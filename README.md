@@ -50,6 +50,12 @@ installed mbx after restore; tiny launchers and Cargo freshness timestamps
 remain intact. When `version` pins an exact release, the archive also carries
 one mbx executable so later warm jobs avoid a separate release download.
 
+The action also sets `MBX_SHARE_OUT_DIR=0` for the job, so build scripts write
+their output inside `target/` where this payload carries it. With sharing on,
+that output lives in mbx's cache directory, which the payload leaves behind,
+and a job that restored `target/` recompiled every crate that includes
+generated sources. A value the job sets for `MBX_SHARE_OUT_DIR` is kept.
+
 The earlier `objects` payload is still available for workflows whose builds
 must share across differing target directories or checkout layouts:
 

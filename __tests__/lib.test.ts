@@ -13,6 +13,7 @@ import {
   generatedRestoreKey,
   githubCacheGeneration,
   githubObjectGcDefault,
+  targetShareOutDirDefault,
   githubApiHeaders,
   githubTokenValue,
   isEmptyExport,
@@ -431,6 +432,22 @@ describe('save policy', () => {
     expect(isSameRepositoryPullRequest({head: repo('fork/mbx'), base: repo('jdx/mbx')})).toBe(false)
     expect(isSameRepositoryPullRequest({head: {repo: null}, base: repo('jdx/mbx')})).toBe(false)
     expect(isSameRepositoryPullRequest(undefined)).toBe(false)
+  })
+})
+
+describe('OUT_DIR sharing with the target payload', () => {
+  it('turns sharing off when the cache carries target', () => {
+    expect(targetShareOutDirDefault('github', 'target', {})).toBe('0')
+  })
+
+  it.each(['1', '0', 'true', 'false', ''])('preserves explicit MBX_SHARE_OUT_DIR=%s', value => {
+    expect(targetShareOutDirDefault('github', 'target', {MBX_SHARE_OUT_DIR: value})).toBeUndefined()
+  })
+
+  it('leaves sharing alone where mbx keeps its own cache directory', () => {
+    expect(targetShareOutDirDefault('github', 'objects', {})).toBeUndefined()
+    expect(targetShareOutDirDefault('local', 'target', {})).toBeUndefined()
+    expect(targetShareOutDirDefault('remote', 'target', {})).toBeUndefined()
   })
 })
 

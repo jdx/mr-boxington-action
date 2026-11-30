@@ -29,6 +29,23 @@ export function githubObjectGcDefault(
   return undefined
 }
 
+/**
+ * Keep build-script output inside `target` when the cache carries `target`.
+ *
+ * mbx otherwise gives rustc a shared `OUT_DIR` in its own cache directory,
+ * which this payload leaves behind. A job that restores the payload then finds
+ * the generated sources missing, and Cargo recompiles every crate that
+ * includes them, with everything downstream.
+ */
+export function targetShareOutDirDefault(
+  backend: Backend,
+  mode: GithubCacheMode,
+  env: NodeJS.ProcessEnv = process.env
+): string | undefined {
+  if (backend === 'github' && mode === 'target' && env.MBX_SHARE_OUT_DIR === undefined) return '0'
+  return undefined
+}
+
 export interface CallingCardRow {
   label: string
   value: string
