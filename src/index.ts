@@ -8,6 +8,7 @@ import {access, chmod, copyFile, mkdir, readFile, stat} from 'node:fs/promises'
 import {constants} from 'node:fs'
 import {homedir} from 'node:os'
 import path from 'node:path'
+import {flushed, runStep} from './exit.js'
 import {
   aliasedInput,
   type BundleForm,
@@ -721,4 +722,11 @@ async function post(): Promise<void> {
 }
 
 const isPost = Boolean(core.getState(POST_STATE))
-;(isPost ? post() : main()).catch(error => core.setFailed(error instanceof Error ? error : String(error)))
+void runStep(isPost ? post : main, {
+  setFailed: core.setFailed,
+  flush: async () => {
+    await Promise.all([flushed(process.stdout), flushed(process.stderr)])
+  },
+  // No argument: keep the failure code `core.setFailed` may have set.
+  exit: () => process.exit()
+})
