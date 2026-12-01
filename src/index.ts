@@ -22,6 +22,7 @@ import {
   generatedRestoreKey,
   githubCacheGeneration,
   githubObjectGcDefault,
+  targetShareOutDirDefault,
   githubApiHeaders,
   githubTokenValue,
   isEmptyExport,
@@ -345,6 +346,8 @@ async function main(): Promise<void> {
     core.exportVariable('MBX_GC_AUTO', gcAuto)
     core.info('Disabled automatic mbx cache GC for this GitHub-hosted object-cache job')
   }
+  const shareOutDir = targetShareOutDirDefault(backend, githubCacheMode)
+  if (shareOutDir !== undefined) core.exportVariable('MBX_SHARE_OUT_DIR', shareOutDir)
   const githubToken = githubTokenValue(core.getInput('github-token'))
   if (githubToken) core.setSecret(githubToken)
   let installed = targetCache ? undefined : await setupMbx(core.getInput('version'), githubToken)
