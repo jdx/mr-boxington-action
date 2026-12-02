@@ -1,6 +1,22 @@
 # Changelog
 
 ---
+## [1.7.5](https://github.com/jdx/mr-boxington-action/compare/v1.7.4..v1.7.5) - 2026-12-02
+
+### 🐛 Bug Fixes
+
+- **(target-cache)** stop recompiling crates that include build-script output (#119) by [@jdx](https://github.com/jdx) in [#119](https://github.com/jdx/mr-boxington-action/pull/119)
+- stop the step idling for ten minutes after a failed cache download (#120) by [@jdx](https://github.com/jdx) in [#120](https://github.com/jdx/mr-boxington-action/pull/120)
+
+### ⚙️ Miscellaneous Tasks
+
+- **(deps)** bump jdx/mise-action from 5.2.8 to 5.2.9 (#111) by [@dependabot[bot]](https://github.com/dependabot[bot]) in [#111](https://github.com/jdx/mr-boxington-action/pull/111)
+- **(deps)** bump jdx/mise-action from 5.2.10 to 5.3.0 (#117) by [@dependabot[bot]](https://github.com/dependabot[bot]) in [#117](https://github.com/jdx/mr-boxington-action/pull/117)
+- add GitHub Actions workflow lockfile (#116) by [@jdx](https://github.com/jdx) in [#116](https://github.com/jdx/mr-boxington-action/pull/116)
+- load hk config from hk: modules and bump hk to 2.15.0 (#118) by [@jdx](https://github.com/jdx) in [#118](https://github.com/jdx/mr-boxington-action/pull/118)
+- ignore unreachable minimatch escape() advisory in npm audit (#121) by [@jdx](https://github.com/jdx) in [#121](https://github.com/jdx/mr-boxington-action/pull/121)
+
+---
 ## [1.7.4](https://github.com/jdx/mr-boxington-action/compare/v1.7.3..v1.7.4) - 2026-11-20
 
 ### 🐛 Bug Fixes
