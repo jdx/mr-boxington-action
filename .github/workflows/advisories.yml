@@ -46,12 +46,19 @@ jobs:
           # filtered out of the JSON report. Each entry needs a reason and
           # the condition under which it can be removed.
           #
-          # GHSA-g3hv-75wg-m249 (minimatch DoS via globparts amplification):
-          # reached only through @actions/cache -> @actions/glob, which pins
-          # minimatch 10.x and calls matchOne(), private in the patched 11.x.
-          # Glob patterns come from the workflow author, not from untrusted
-          # input. Remove once @actions/glob supports minimatch >=11.0.1.
-          ignored='["https://github.com/advisories/GHSA-g3hv-75wg-m249"]'
+          # Both minimatch advisories are reached only through @actions/cache
+          # -> @actions/glob, which pins minimatch 10.x and calls matchOne(),
+          # private in the patched 11.x, so an override would break cache
+          # path matching. Remove them once @actions/glob supports
+          # minimatch >=11.0.8.
+          #
+          # GHSA-g3hv-75wg-m249 (DoS via globparts amplification): glob
+          # patterns come from the workflow author, not from untrusted input.
+          #
+          # GHSA-c859-jr93-m5j4 (minimatch.escape() output matches more or
+          # less than the literal input): nothing in the bundle calls
+          # escape(); @actions/glob only constructs Minimatch and matches.
+          ignored='["https://github.com/advisories/GHSA-g3hv-75wg-m249","https://github.com/advisories/GHSA-c859-jr93-m5j4"]'
           npm audit --audit-level=moderate --json > "$RUNNER_TEMP/audit.json" || true
           # An audit that errors out (registry unreachable) has no
           # .vulnerabilities; treat that as a failure so it still reports.
