@@ -1,4 +1,15 @@
-import {chmod, copyFile, open, readdir, rm, stat, truncate, utimes} from 'node:fs/promises'
+import {
+  chmod,
+  copyFile,
+  lstat,
+  open,
+  readdir,
+  realpath,
+  rm,
+  stat,
+  truncate,
+  utimes
+} from 'node:fs/promises'
 import path from 'node:path'
 
 const BUILD_SCRIPT_REAL_SUFFIX = '.mbx-real'
@@ -211,6 +222,32 @@ async function installCachedBinary(source: string, destination: string): Promise
   if (process.platform !== 'win32') await chmod(destination, 0o755)
 }
 
+/**
+ * Remove the mbx executable an earlier version of this action wrote beside a
+ * build script it restored. It filled the `build-script-build` alias whether or
+ * not the alias existed, and Cargo's per-unit layout, whose executables sit in
+ * an `out` directory, has none: every restore added a full copy of mbx per
+ * build script, and the next save packed them.
+ *
+ * Only a regular file with a single name is removed, so an alias Cargo had
+ * hard-linked to the build script would be left alone.
+ */
+async function removeStrayAlias(shim: string): Promise<boolean> {
+  if (path.basename(path.dirname(shim)) !== 'out') return false
+  const alias = cargoBuildScriptAlias(shim)
+  if (alias === shim) return false
+  try {
+    const metadata = await lstat(alias)
+    if (!metadata.isFile() || metadata.nlink !== 1) return false
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
+    throw error
+  }
+  if (await isShellLauncher(alias)) return false
+  await rm(alias)
+  return true
+}
+
 export async function dehydrateMbxShimBinaries(targetDirectory: string): Promise<number> {
   let removed = 0
   await visitShimDirectories(targetDirectory, async shimDirectory => {
@@ -226,6 +263,7 @@ export async function dehydrateMbxShimBinaries(targetDirectory: string): Promise
   // every Cargo build-script path. The preserved `.mbx-real` sibling identifies
   // those paths without guessing names. Keep newer tiny shell launchers intact.
   await visitBuildScriptShims(targetDirectory, async shim => {
+    if (await removeStrayAlias(shim)) removed += 1
     if (await isShellLauncher(shim)) return
     for (const installed of [shim, cargoBuildScriptAlias(shim)]) {
       try {
@@ -253,21 +291,218 @@ export async function hydrateMbxShimBinaries(
     if (process.platform !== 'win32') await chmod(binary, 0o755)
     hydrated += 1
   })
+  // The save leaves an emptied file where it omitted a copied mbx executable,
+  // so only an empty file is one to fill. A path that is absent was never
+  // there: Cargo's per-unit layout has no `build-script-build` alias, and
+  // writing mbx to it would put a full copy beside every build script.
   await visitBuildScriptShims(targetDirectory, async shim => {
     for (const installed of [shim, cargoBuildScriptAlias(shim)]) {
       let metadata
       try {
         metadata = await stat(installed)
-        if (metadata.size > 0) continue
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+        continue
       }
+      if (metadata.size > 0) continue
       await installCachedBinary(sourceBinary, installed)
-      if (metadata) await utimes(installed, metadata.atime, metadata.mtime)
+      await utimes(installed, metadata.atime, metadata.mtime)
       hydrated += 1
     }
   })
   return hydrated
+}
+
+/** Whether `child` names a path strictly below `parent`. */
+export function isStrictlyInside(parent: string, child: string): boolean {
+  const relative = path.relative(path.resolve(parent), path.resolve(child))
+  return (
+    relative !== '' &&
+    relative !== '..' &&
+    !relative.startsWith(`..${path.sep}`) &&
+    !path.isAbsolute(relative)
+  )
+}
+
+/**
+ * Make everything below `directory` removable: owner write and search
+ * permission on every directory, and on Windows the write bit on every file,
+ * because Windows refuses to delete a read-only file whatever its directory
+ * allows. Symbolic links are left alone.
+ */
+export async function makeTreeRemovable(directory: string, platform: NodeJS.Platform): Promise<void> {
+  const mode = (await lstat(directory)).mode
+  await chmod(directory, mode | 0o700)
+  for (const entry of await readdir(directory, {withFileTypes: true})) {
+    const child = path.join(directory, entry.name)
+    if (entry.isDirectory()) {
+      await makeTreeRemovable(child, platform)
+    } else if (platform === 'win32' && entry.isFile()) {
+      const fileMode = (await lstat(child)).mode
+      if ((fileMode & 0o200) === 0) await chmod(child, fileMode | 0o200)
+    }
+  }
+}
+
+/**
+ * Reduce mbx's cache directory to the learned incremental state the `target`
+ * payload carries, removing its object store, generated sources, and
+ * records. Returns how many top-level entries were removed.
+ *
+ * mbx's store holds read-only directories and files, so they are made
+ * removable first. Nothing is touched unless the cache directory is a real
+ * directory strictly inside `toolDirectory`, the directory the action created
+ * for this payload, both as named and with symbolic links resolved.
+ */
+export async function reduceMbxCacheToIncremental(
+  cacheDirectory: string,
+  toolDirectory: string,
+  platform: NodeJS.Platform = process.platform
+): Promise<number> {
+  if (!isStrictlyInside(toolDirectory, cacheDirectory)) {
+    throw new Error(
+      `refusing to prune ${cacheDirectory}: it is not inside the action's tool directory ${toolDirectory}`
+    )
+  }
+  let metadata
+  try {
+    metadata = await lstat(cacheDirectory)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0
+    throw error
+  }
+  if (
+    !metadata.isDirectory() ||
+    !isStrictlyInside(await realpath(toolDirectory), await realpath(cacheDirectory))
+  ) {
+    throw new Error(
+      `refusing to prune ${cacheDirectory}: it is not a directory inside the action's tool directory ${toolDirectory}`
+    )
+  }
+  let removed = 0
+  for (const entry of await readdir(cacheDirectory, {withFileTypes: true})) {
+    if (entry.name === 'incremental' && entry.isDirectory()) continue
+    const child = path.join(cacheDirectory, entry.name)
+    if (entry.isDirectory()) {
+      await makeTreeRemovable(child, platform)
+    } else if (platform === 'win32' && entry.isFile()) {
+      const fileMode = (await lstat(child)).mode
+      if ((fileMode & 0o200) === 0) await chmod(child, fileMode | 0o200)
+    }
+    await remove(child)
+    removed += 1
+  }
+  return removed
+}
+
+export interface CarriedStatePreparation {
+  /** Reduce the cache directory to its incremental state. */
+  reduce: () => Promise<number>
+  /** Run `mbx gc` against the cache directory and return its exit code. */
+  collect: () => Promise<number>
+  warn: (message: string) => void
+}
+
+/**
+ * Prepare the carried mbx cache directory for saving: reduce it, let mbx
+ * collect incremental state no recent build used, and reduce it again.
+ *
+ * Reducing first keeps `mbx gc` from walking an object store that is about to
+ * be deleted. The second reduction removes the records the collection writes,
+ * and anything a background collector the job started wrote meanwhile: `mbx gc`
+ * waits for that collector's lock before it runs. A failed or missing `mbx gc`
+ * is only a warning, since uncollected state is still valid state.
+ */
+export async function prepareCarriedIncrementalState({
+  reduce,
+  collect,
+  warn
+}: CarriedStatePreparation): Promise<void> {
+  await reduce()
+  try {
+    const exitCode = await collect()
+    if (exitCode !== 0) {
+      warn(`mbx gc exited with code ${exitCode}; saving the incremental state uncollected`)
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    warn(`mbx gc did not run (${message}); saving the incremental state uncollected`)
+  }
+  await reduce()
+}
+
+const REGISTRY_DOWNLOAD_DIRECTORIES = ['cache', 'src'] as const
+
+/**
+ * The names under each `registry/cache/<index>` and `registry/src/<index>`
+ * directory of a Cargo home, keyed by `cache/<index>` or `src/<index>`. A
+ * missing directory at any level records nothing.
+ */
+export type RegistryDownloads = Map<string, Set<string>>
+
+async function namesIn(directory: string): Promise<string[] | undefined> {
+  try {
+    return await readdir(directory)
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === 'ENOENT' || code === 'ENOTDIR') return undefined
+    throw error
+  }
+}
+
+async function registryIndexDirectories(kindDirectory: string): Promise<string[]> {
+  const indexes: string[] = []
+  for (const name of (await namesIn(kindDirectory)) ?? []) {
+    if (await directoryExists(path.join(kindDirectory, name))) indexes.push(name)
+  }
+  return indexes
+}
+
+export async function snapshotRegistryDownloads(cargoHome: string): Promise<RegistryDownloads> {
+  const snapshot: RegistryDownloads = new Map()
+  for (const kind of REGISTRY_DOWNLOAD_DIRECTORIES) {
+    const kindDirectory = path.join(cargoHome, 'registry', kind)
+    for (const index of await registryIndexDirectories(kindDirectory)) {
+      snapshot.set(`${kind}/${index}`, new Set((await namesIn(path.join(kindDirectory, index))) ?? []))
+    }
+  }
+  return snapshot
+}
+
+async function removeDownloaded(entry: string): Promise<void> {
+  // Unpacked sources can be read-only, which would stop their removal.
+  if ((await lstat(entry)).isDirectory()) await makeTreeRemovable(entry, process.platform)
+  await remove(entry)
+}
+
+/**
+ * Remove every entry under `registry/cache/<index>` and `registry/src/<index>`
+ * that `before` did not record, including whole index directories that did
+ * not exist then. Returns how many crates were removed, counting a `.crate`
+ * file and its unpacked directory as one.
+ */
+export async function removeRegistryDownloadsSince(
+  cargoHome: string,
+  before: RegistryDownloads
+): Promise<number> {
+  const removed = new Set<string>()
+  for (const kind of REGISTRY_DOWNLOAD_DIRECTORIES) {
+    const kindDirectory = path.join(cargoHome, 'registry', kind)
+    for (const index of await registryIndexDirectories(kindDirectory)) {
+      const indexDirectory = path.join(kindDirectory, index)
+      const known = before.get(`${kind}/${index}`)
+      const added = ((await namesIn(indexDirectory)) ?? []).filter(name => !known?.has(name))
+      for (const name of added) {
+        removed.add(`${index}/${kind === 'cache' ? name.replace(/\.crate$/, '') : name}`)
+      }
+      if (!known) {
+        await removeDownloaded(indexDirectory)
+        continue
+      }
+      for (const name of added) await removeDownloaded(path.join(indexDirectory, name))
+    }
+  }
+  return removed.size
 }
 
 export async function pruneCargoTargetCache(

@@ -251,6 +251,104 @@ export function cacheLinksValue(value: string, platform: NodeJS.Platform): strin
   throw new Error(`cache-links must be "auto", "true", or "false", got ${JSON.stringify(value)}`)
 }
 
+/** The `target` payload's tool directory, which its cache entry carries. */
+export const TARGET_TOOL_DIRECTORY = 'mbx-target-tool'
+
+/** mbx's cache directory inside the tool directory, while state is carried. */
+export const TARGET_MBX_CACHE_DIRECTORY = 'mbx-cache'
+
+export function targetToolDirectory(
+  env: NodeJS.ProcessEnv,
+  home: string
+): string {
+  return path.join(env.RUNNER_TEMP || path.join(home, '.cache'), TARGET_TOOL_DIRECTORY)
+}
+
+export interface TargetModeSettings {
+  /** Variables to export, in order. */
+  exports: [string, string][]
+  /**
+   * mbx's cache directory when incremental state travels with the target, or
+   * undefined when the caller's own settings leave it alone.
+   */
+  cacheDirectory?: string
+  /** Why incremental state is not carried, when it is not. */
+  skipped?: string
+}
+
+/**
+ * The variables the `target` payload exports beyond the remote and view
+ * settings.
+ *
+ * Every one is skipped when the caller already set it, which is how a
+ * workflow opts out. `targetShareOutDirDefault` has already kept build-script
+ * output inside `target`. Workspace crates keep rustc's incremental state
+ * from their first compilation, in an mbx cache directory inside the tool
+ * directory the entry
+ * already saves, so a fresh checkout compiles them incrementally instead of
+ * from nothing. A caller that names mbx's cache directory or decides eager
+ * incremental compilation itself keeps that choice, and the payload then
+ * keeps link caching off as it always has, since nothing of it would be
+ * saved.
+ */
+export function targetModeSettings(
+  toolDirectory: string,
+  cacheLinksInput: string,
+  platform: NodeJS.Platform,
+  env: NodeJS.ProcessEnv
+): TargetModeSettings {
+  const exports: [string, string][] = []
+  const owned = ['MBX_CACHE_DIR', 'MBX_EAGER_INCREMENTAL'].filter(name => env[name] !== undefined)
+  if (owned.length > 0) {
+    exports.push(['MBX_CACHE_LINKS', '0'])
+    return {
+      exports,
+      skipped: `${owned.join(' and ')} ${owned.length > 1 ? 'are' : 'is'} already set`
+    }
+  }
+  const cacheDirectory = path.join(toolDirectory, TARGET_MBX_CACHE_DIRECTORY)
+  exports.push(['MBX_CACHE_DIR', cacheDirectory], ['MBX_EAGER_INCREMENTAL', '1'])
+  // Keeps a newer mbx from packing incremental state into its shared store,
+  // which this payload never saves.
+  if (env.MBX_SHARED_INCREMENTAL === undefined) exports.push(['MBX_SHARED_INCREMENTAL', '0'])
+  // The post step collects once before saving; a background sweep could still
+  // be writing into the directory while it is reduced and archived.
+  if (env.MBX_GC_AUTO === undefined) exports.push(['MBX_GC_AUTO', '0'])
+  // A binary crate keeps incremental state only while its link is cached.
+  const cacheLinks = cacheLinksValue(cacheLinksInput, platform)
+  if (cacheLinks !== undefined) exports.push(['MBX_CACHE_LINKS', cacheLinks])
+  return {exports, cacheDirectory}
+}
+
+/**
+ * How long carried incremental state may go unused before the post step's
+ * collection drops it. A dependency update, a toolchain update, or a change
+ * of flags renames a crate's state directory, and the old one would otherwise
+ * ride along in every later entry for mbx's default of thirty days. A week is
+ * how long GitHub keeps a cache entry nothing reads.
+ */
+export const CARRIED_STATE_MAX_AGE = '7d'
+
+/**
+ * The environment for the post step's `mbx gc` over the carried directory:
+ * the job's own, pointed at that directory, with the shorter age limit unless
+ * the job chose one.
+ */
+export function carriedStateCollectionEnv(
+  env: NodeJS.ProcessEnv,
+  cacheDirectory: string
+): Record<string, string> {
+  const result: Record<string, string> = {}
+  for (const [name, value] of Object.entries(env)) {
+    if (value !== undefined) result[name] = value
+  }
+  result.MBX_CACHE_DIR = cacheDirectory
+  if (env.MBX_GC_INCREMENTAL_MAX_AGE === undefined) {
+    result.MBX_GC_INCREMENTAL_MAX_AGE = CARRIED_STATE_MAX_AGE
+  }
+  return result
+}
+
 export function releaseTarget(platform: NodeJS.Platform, arch: string): string {
   const targets: Record<string, string> = {
     'linux:x64': 'x86_64-unknown-linux-musl',
@@ -430,6 +528,12 @@ export function isEmptyExport(output: string): boolean {
 export function rustcIdentityArgs(toolchain: string): string[] {
   const name = toolchain.trim().replace(/^\+/, '')
   return name ? [`+${name}`, '-vV'] : ['-vV']
+}
+
+/** The `rustc` arguments that print the sysroot of the toolchain `rustcIdentityArgs` asks. */
+export function rustcSysrootArgs(toolchain: string): string[] {
+  const name = toolchain.trim().replace(/^\+/, '')
+  return name ? [`+${name}`, '--print', 'sysroot'] : ['--print', 'sysroot']
 }
 
 /**

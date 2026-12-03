@@ -4,6 +4,7 @@ import {describe, expect, it} from 'vitest'
 import {
   aliasedInput,
   cacheLinksValue,
+  carriedStateCollectionEnv,
   cacheRevision,
   canReuseCachedMbx,
   callingCard,
@@ -33,6 +34,8 @@ import {
   isSameRepositoryPullRequest,
   savePolicy,
   supportsDirectoryBundle,
+  targetModeSettings,
+  targetToolDirectory,
   toolchainSegment,
   validateCleanTargetBeforeExport,
   verifiedReleaseAsset
@@ -478,6 +481,71 @@ describe('object cache GC policy', () => {
   })
 })
 
+describe('target mode settings', () => {
+  const tool = path.join('/runner/temp', 'mbx-target-tool')
+  const cache = path.join(tool, 'mbx-cache')
+
+  it('keeps the tool directory under RUNNER_TEMP', () => {
+    expect(targetToolDirectory({RUNNER_TEMP: '/runner/temp'}, '/home/runner')).toBe(tool)
+    expect(targetToolDirectory({}, '/home/runner')).toBe(
+      path.join('/home/runner', '.cache', 'mbx-target-tool')
+    )
+  })
+
+  it('carries incremental state in the tool directory by default', () => {
+    expect(targetModeSettings(tool, 'auto', 'linux', {})).toEqual({
+      exports: [
+        ['MBX_CACHE_DIR', cache],
+        ['MBX_EAGER_INCREMENTAL', '1'],
+        ['MBX_SHARED_INCREMENTAL', '0'],
+        ['MBX_GC_AUTO', '0'],
+        ['MBX_CACHE_LINKS', '1']
+      ],
+      cacheDirectory: cache
+    })
+  })
+
+  it('follows the cache-links input while state is carried', () => {
+    const links = (input: string, platform: NodeJS.Platform) =>
+      targetModeSettings(tool, input, platform, {}).exports.find(
+        ([name]) => name === 'MBX_CACHE_LINKS'
+      )?.[1]
+    expect(links('auto', 'darwin')).toBeUndefined()
+    expect(links('true', 'darwin')).toBe('1')
+    expect(links('false', 'linux')).toBe('0')
+    expect(() => targetModeSettings(tool, 'sometimes', 'linux', {})).toThrow(/cache-links/)
+  })
+
+  it('preserves an explicit MBX_SHARED_INCREMENTAL', () => {
+    const settings = targetModeSettings(tool, 'auto', 'linux', {MBX_SHARED_INCREMENTAL: '1'})
+    expect(settings.exports.map(([name]) => name)).not.toContain('MBX_SHARED_INCREMENTAL')
+    expect(settings.cacheDirectory).toBe(cache)
+  })
+
+  it.each(['0', '1', ''])('preserves explicit MBX_GC_AUTO=%s', value => {
+    const settings = targetModeSettings(tool, 'auto', 'linux', {MBX_GC_AUTO: value})
+    expect(settings.exports.map(([name]) => name)).not.toContain('MBX_GC_AUTO')
+    expect(settings.cacheDirectory).toBe(cache)
+  })
+
+  it.each([
+    [{MBX_CACHE_DIR: '/elsewhere'}, 'MBX_CACHE_DIR is already set'],
+    [{MBX_EAGER_INCREMENTAL: '0'}, 'MBX_EAGER_INCREMENTAL is already set'],
+    [{MBX_EAGER_INCREMENTAL: ''}, 'MBX_EAGER_INCREMENTAL is already set'],
+    [
+      {MBX_CACHE_DIR: '/elsewhere', MBX_EAGER_INCREMENTAL: '1'},
+      'MBX_CACHE_DIR and MBX_EAGER_INCREMENTAL are already set'
+    ]
+  ])('leaves incremental state alone when the caller set %o', (env, skipped) => {
+    expect(targetModeSettings(tool, 'auto', 'linux', env)).toEqual({
+      exports: [
+        ['MBX_CACHE_LINKS', '0']
+      ],
+      skipped
+    })
+  })
+})
+
 describe('cargo target directory', () => {
   it('defaults to target at the job working directory', () => {
     expect(cargoTargetDirectory('', '/work')).toBe(path.resolve('/work', 'target'))
@@ -584,5 +652,27 @@ describe('remote backend', () => {
     expect(remoteStatus(doctor({severity: 'pass', name: 'cargo', detail: 'cargo 1.99'})).state).toBe(
       'unknown'
     )
+  })
+})
+
+describe('carriedStateCollectionEnv', () => {
+  it('points the collection at the carried directory with a one-week age limit', () => {
+    const env = carriedStateCollectionEnv({PATH: '/bin', MBX_CACHE_DIR: '/elsewhere', UNSET: undefined}, '/tool/mbx-cache')
+    expect(env).toEqual({
+      PATH: '/bin',
+      MBX_CACHE_DIR: '/tool/mbx-cache',
+      MBX_GC_INCREMENTAL_MAX_AGE: '7d'
+    })
+  })
+
+  it("keeps the job's own age limit", () => {
+    expect(
+      carriedStateCollectionEnv({MBX_GC_INCREMENTAL_MAX_AGE: '30d'}, '/tool/mbx-cache')
+        .MBX_GC_INCREMENTAL_MAX_AGE
+    ).toBe('30d')
+    expect(
+      carriedStateCollectionEnv({MBX_GC_INCREMENTAL_MAX_AGE: ''}, '/tool/mbx-cache')
+        .MBX_GC_INCREMENTAL_MAX_AGE
+    ).toBe('')
   })
 })

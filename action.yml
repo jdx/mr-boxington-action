@@ -29,7 +29,7 @@ inputs:
     description: Value included in generated GitHub cache keys; change it to start fresh
     default: v1
   github-cache-mode:
-    description: GitHub cache payload, either the warm Cargo "target" tree or portable mbx "objects"
+    description: GitHub cache payload, either the warm Cargo "target" tree with mbx's incremental state for workspace crates, or portable mbx "objects"
     default: target
   isolate-objects-cache:
     description: Use a private RUNNER_TEMP mbx store and bundle for GitHub objects caching; intended for disposable hosted runners
@@ -53,8 +53,23 @@ inputs:
     description: Cargo workspace directory, relative to the job's working directory; the "target" payload caches its target tree and prunes it against that workspace
     default: .
   cache-links:
-    description: Cache native links; "auto" enables this on Linux
+    description: Cache native links; "auto" enables this on Linux; the "target" payload keeps it off when the job sets MBX_CACHE_DIR or MBX_EAGER_INCREMENTAL
     default: auto
+  compiler-warm:
+    description: On Linux with the GitHub backend, read the Rust toolchain's recorded pages into memory in the background while the cache restores, and carry that page map between jobs; set to "false" to turn it off
+    default: "true"
+  raise-dirty-page-limits:
+    description: On GitHub-hosted Linux runners, raise the kernel's dirty-page limits (vm.dirty_background_ratio to 50, vm.dirty_ratio to 80) for the rest of the job so restoring the cache and the build's writes are not held to the disk's write speed; does nothing on self-hosted runners, macOS or Windows; set to "false" to keep the runner's values
+    default: "true"
+  restore-source-times:
+    description: In the default target mode of the GitHub backend, give git-tracked files that have not changed since the restored cache was saved the modification times they had in the saving job, and every other tracked file and directory a later time, so Cargo does not rebuild workspace crates whose sources are unchanged; a crate or build script that also read a file git does not track is still rebuilt in every job; does nothing when the checkout is not a git repository, git is not on PATH, or the target directory held files before the cache was restored; set to "false" to leave modification times alone
+    default: "true"
+  selective-restore:
+    description: In the default target mode of the GitHub backend on Linux, a job that only restores the cache (it will not save one) leaves out of the restore the output files and Cargo fingerprints of the workspace crates its build will compile again, and the mbx incremental state of the workspace crates it will not compile; which crates those are is worked out from the tracked files that changed since the cache was saved, and a wrong guess only makes Cargo build a crate again; needs restore-source-times and GNU tar, and the whole cache is restored when either is missing, when the restore fails, and in every job that saves the cache; does nothing on macOS and Windows, where every job restores the whole cache; set to "false" to always restore the whole cache
+    default: "true"
+  restore-generated-files:
+    description: In the default target mode of the GitHub backend, a file that a workspace build script generated beside its sources, in a path git ignores, and asked Cargo to watch is saved with the cache and put back in the next job when the checkout does not have it, so Cargo does not run that script again and rebuild the package in every job; the build then uses the file as it was when the cache was saved; needs restore-source-times; set to "false" to have such scripts run in every job
+    default: "true"
   remote-url:
     description: Remote cache URL for the remote backend, either a cache server or an s3:// bucket; when omitted, MBX_REMOTE_URL from an earlier step is kept
     required: false
