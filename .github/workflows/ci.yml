@@ -105,15 +105,99 @@ jobs:
           PRIMARY_KEY: ${{ steps.mbx.outputs.cache-primary-key }}
         run: |
           node -e "const k = process.env.PRIMARY_KEY; if (!/-mbx-target-default-ci-target-/.test(k)) { console.error('default cache key is not scoped to the target payload: ' + k); process.exit(1) }"
-          node -e "if (process.env.MBX_TARGET_VIEWS !== '0' || process.env.MBX_CACHE_LINKS !== '0') { console.error('target mode must keep Cargo in place and skip link objects'); process.exit(1) }"
+          node -e "if (process.env.MBX_TARGET_VIEWS !== '0' || process.env.MBX_SHARE_OUT_DIR !== '0') { console.error('target mode must keep Cargo and build-script output in place'); process.exit(1) }"
+          node -e "const path = require('path'); if (process.env.MBX_CACHE_DIR !== path.join(process.env.RUNNER_TEMP, 'mbx-target-tool', 'mbx-cache') || process.env.MBX_EAGER_INCREMENTAL !== '1') { console.error('target mode must keep incremental state in the cached tool directory'); process.exit(1) }"
+          node -e "if ((process.platform === 'linux') !== (process.env.MBX_CACHE_LINKS === '1')) { console.error('target mode must follow cache-links while it carries incremental state'); process.exit(1) }"
       - name: Build into the in-place target
         run: mbx build --locked --manifest-path .github/e2e/fixture/Cargo.toml
+      - name: Check incremental state is in the cached tool directory
+        run: node -e "const fs = require('fs'); const path = require('path'); if (!fs.existsSync(path.join(process.env.MBX_CACHE_DIR, 'incremental'))) { console.error('no incremental state under MBX_CACHE_DIR'); process.exit(1) }"
       - name: Check Cargo state stayed in place
         # Cargo before 1.100 keeps fingerprints in `target/debug/.fingerprint`;
         # newer Cargo keeps them per unit under `target/debug/build/*/*/fingerprint`.
         # Runner images carry different Rust releases, so accept either.
         run: |
           node -e "const fs = require('fs'); const path = require('path'); const profile = '.github/e2e/fixture/target/debug'; const units = fs.existsSync(path.join(profile, 'build')) ? fs.readdirSync(path.join(profile, 'build')).flatMap(pkg => fs.readdirSync(path.join(profile, 'build', pkg)).map(unit => path.join(profile, 'build', pkg, unit, 'fingerprint'))) : []; if (!fs.existsSync(path.join(profile, '.fingerprint')) && !units.some(dir => fs.existsSync(dir))) { console.error('no fingerprint tree in the workspace target'); process.exit(1) }"
+
+  # A selective restore lies between two jobs: one saves a tree with its plan,
+  # another restores from it with a checkout that differs. These two act that
+  # out through the action itself on every system. Only the Linux pull-request
+  # job restores selectively; macOS, Windows and a job that will save must
+  # restore the whole tree, and the check fails when they do not.
+  selective-save:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    # While GitHub rolls out a runner image, the jobs of one run can get images
+    # with different Rust releases, and the cache key follows the compiler: the
+    # restoring job would look under another key than the saving job wrote.
+    # Naming the toolchain keeps both on one key. It must be a release whose
+    # Cargo writes one directory per unit, which the selective restore needs.
+    env:
+      RUSTUP_TOOLCHAIN: "1.100.1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install the toolchain both jobs build with
+        shell: bash
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+      # Before the action runs, so the tree it saves was built from a source
+      # the restoring job's checkout does not have.
+      - name: Change a crate so the saved tree differs from the checkout
+        run: node .github/e2e/selective-restore.mjs edit
+      - uses: ./
+        with:
+          # One generation per workflow run: the restoring job must find this
+          # job's entry and no other, and no real build restores it.
+          cache-generation: selective-ci-${{ github.run_id }}
+          working-directory: .github/e2e/selective
+          save-on-pull-request: true
+      - run: mbx build --locked --manifest-path .github/e2e/selective/Cargo.toml
+
+  selective-restore:
+    needs: selective-save
+    permissions:
+      contents: read
+      # Deletes the entries the saving job wrote for this run.
+      actions: write
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    # The saving job's toolchain, for the reason given there.
+    env:
+      RUSTUP_TOOLCHAIN: "1.100.1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install the toolchain both jobs build with
+        shell: bash
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+      - id: mbx
+        uses: ./
+        with:
+          cache-generation: selective-ci-${{ github.run_id }}
+          working-directory: .github/e2e/selective
+      - name: Check what the restore brought back, then build and run
+        env:
+          SAVE_ELIGIBLE: ${{ steps.mbx.outputs.cache-save-eligible }}
+          # A fork's pull request saves nothing for this job to restore.
+          EXPECT_SAVED: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+        run: node .github/e2e/selective-restore.mjs check
+      - name: Delete this run's cache entries
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRIMARY_KEY: ${{ steps.mbx.outputs.cache-primary-key }}
+          GENERATION: selective-ci-${{ github.run_id }}
+        run: node .github/e2e/selective-restore.mjs clean
 
   toolchain:
     runs-on: ubuntu-latest
@@ -257,7 +341,7 @@ jobs:
 
   final:
     permissions: {}
-    needs: [action, hk, remote, remote-missing, server, target, test, toolchain]
+    needs: [action, hk, remote, remote-missing, selective-restore, selective-save, server, target, test, toolchain]
     runs-on: ubuntu-latest
     timeout-minutes: 1
     # Run on success or upstream failure but skip when the workflow is cancelled
