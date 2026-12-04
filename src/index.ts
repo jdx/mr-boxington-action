@@ -1019,6 +1019,12 @@ interface UnitUseAtSave {
    * build's read of a restored file moves its access time.
    */
   tracked: boolean
+  /**
+   * When the main step finished restoring the target directory, in
+   * milliseconds; undefined when the job restored nothing into it or it
+   * already held files, and its units are then not collected.
+   */
+  restoredAt?: number
 }
 
 /**
@@ -1027,9 +1033,12 @@ interface UnitUseAtSave {
  */
 function beginUnitUse(targetDirectory: string): UnitUseAtSave {
   try {
+    const restoredAt = Number(core.getState(TARGET_RESTORED_AT_STATE))
+    const tracked = tracksUnitUse(process.platform, targetDirectory)
     return {
       recorded: readUnitUse(targetDirectory),
-      tracked: tracksUnitUse(process.platform, targetDirectory)
+      tracked,
+      restoredAt: tracked && restoredAt > 0 ? restoredAt : undefined
     }
   } catch (error) {
     core.debug(`Could not read the build units' last use: ${String(error)}`)
@@ -1044,8 +1053,8 @@ function beginUnitUse(targetDirectory: string): UnitUseAtSave {
  * units longer.
  */
 function settleRestoredUnitUse(targetDirectory: string, unitUse: UnitUseAtSave): void {
-  const restoredAt = Number(core.getState(TARGET_RESTORED_AT_STATE))
-  if (!unitUse.tracked || !(restoredAt > 0)) return
+  const {restoredAt} = unitUse
+  if (restoredAt === undefined) return
   try {
     const settled = settleUnitUse({targetDirectory, recorded: unitUse.recorded, restoredAt})
     if (settled.units > 0) core.info(describeSettledUnitUse(settled))
@@ -1201,8 +1210,9 @@ async function post(): Promise<void> {
     // profile before it removes a unit from it, and the pruning removes the
     // lock file with the rest of what Cargo left beside `build`. mbx finds
     // the target directory through the record a build left of it, which stays
-    // for the collection only where the units' last uses can be trusted;
-    // without it the collection leaves the target directory alone.
+    // for the collection only in a job that restored the directory and can
+    // trust its units' last uses; without it the collection leaves the target
+    // directory alone, as it always did.
     const mbxCache = core.getState(TARGET_MBX_CACHE_STATE)
     if (mbxCache) {
       const toolDirectory = targetToolDirectory(process.env, homedir())
@@ -1212,7 +1222,9 @@ async function post(): Promise<void> {
             mbxCache,
             toolDirectory,
             process.platform,
-            pass === 'before-collection' && unitUse.tracked ? [MBX_TARGET_RECORDS] : []
+            pass === 'before-collection' && unitUse.restoredAt !== undefined
+              ? [MBX_TARGET_RECORDS]
+              : []
           ),
         collect: async () => {
           if (!mbx) throw new Error('the action recorded no mbx executable')

@@ -158,7 +158,8 @@ describe('the recorded last uses', () => {
   })
 })
 
-describe('settling last uses after a restore', () => {
+// The times are set with `touch -a -d @seconds`, as GNU and BusyBox read it.
+describe.skipIf(process.platform !== 'linux')('settling last uses after a restore', () => {
   // A restore gives every file the time of the extraction as its access time
   // and hands the modification times back as they were saved.
   const extracted = NOW - 60_000
@@ -182,6 +183,73 @@ describe('settling last uses after a restore', () => {
     )
     expect(lastUse(directory)).toBe(NOW - 9 * DAY_MS)
     expect((await lstat(directory)).mtimeMs).toBe(built)
+  })
+
+  it('does not write modification times, down to the nanosecond', async () => {
+    const root = await target()
+    const relative = 'debug/build/a/1/fingerprint'
+    const directory = path.join(root, ...relative.split('/'))
+    await mkdir(directory, {recursive: true})
+    // Written now, so the times are whatever the filesystem keeps.
+    const file = path.join(directory, 'dep-lib-crate')
+    await writeFile(file, 'dep-info')
+    const before = await lstat(file, {bigint: true})
+
+    const settled = settleUnitUse({
+      targetDirectory: root,
+      // A recorded time with a fraction of a second, which is dropped.
+      recorded: new Map([[relative, NOW - 9 * DAY_MS + 678]]),
+      restoredAt: Date.now() + 60_000
+    })
+
+    expect(settled).toEqual({units: 1, unused: 1, aged: 1})
+    const after = await lstat(file, {bigint: true})
+    expect(after.mtimeNs).toBe(before.mtimeNs)
+    expect(after.atimeNs).toBe(BigInt(NOW - 9 * DAY_MS) * 1_000_000n)
+  })
+
+  it('sets the access time of regular files only, once for each unit', async () => {
+    const root = await target()
+    const relative = 'debug/build/a/1/fingerprint'
+    const directory = await unit(root, relative, extracted, built)
+    await mkdir(path.join(directory, 'nested'))
+    await utimes(path.join(directory, 'nested'), extracted / 1000, built / 1000)
+    await utimes(directory, built / 1000, built / 1000)
+    const calls: {files: string[]; seconds: number}[] = []
+
+    const settled = settleUnitUse({
+      targetDirectory: root,
+      recorded: new Map([[relative, NOW - 9 * DAY_MS]]),
+      restoredAt,
+      setAccessTime: (files, seconds) => calls.push({files: files.map(file => path.basename(file)).sort(), seconds})
+    })
+
+    expect(settled).toEqual({units: 1, unused: 1, aged: 1})
+    expect(calls).toEqual([
+      {
+        files: ['dep-lib-crate', 'invoked.timestamp', 'lib-crate', 'lib-crate.json'],
+        seconds: (NOW - 9 * DAY_MS) / 1000
+      }
+    ])
+  })
+
+  it('leaves a unit whose times cannot be set looking recently used', async () => {
+    const root = await target()
+    const relative = 'debug/build/a/1/fingerprint'
+    const directory = await unit(root, relative, extracted, built)
+    const before = await times(directory)
+
+    const settled = settleUnitUse({
+      targetDirectory: root,
+      recorded: new Map([[relative, NOW - 9 * DAY_MS]]),
+      restoredAt,
+      setAccessTime: () => {
+        throw new Error('touch: not found')
+      }
+    })
+
+    expect(settled).toEqual({units: 1, unused: 1, aged: 0})
+    expect(await times(directory)).toEqual(before)
   })
 
   it('leaves a unit a build read or wrote after the restore', async () => {

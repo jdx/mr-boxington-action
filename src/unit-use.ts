@@ -1,3 +1,4 @@
+import {execFileSync} from 'node:child_process'
 import {
   closeSync,
   lstatSync,
@@ -35,6 +36,7 @@ import path from 'node:path'
  * directory, and writes the file again from what is left.
  *
  * Only access times are ever moved, and only on units the job did not use.
+ * Modification times are not written at all: Cargo compares them.
  * Nothing here removes a file: which units go, and after how long, is mbx's
  * decision alone.
  */
@@ -201,6 +203,23 @@ export function tracksUnitUse(platform: NodeJS.Platform, targetDirectory: string
   return platform === 'linux' && accessTimesRecorded(targetDirectory)
 }
 
+/** Sets the access time of `files` to `seconds` and nothing else. */
+export type SetAccessTime = (files: string[], seconds: number) => void
+
+/**
+ * Sets only the access time, with `touch -a`. Node's `utimes` always writes
+ * both times, and the modification time it is handed back has passed through
+ * a floating-point number of seconds, which moves it by a fraction of a
+ * microsecond. `touch -a` tells the kernel to leave the modification time as
+ * it is. Whole seconds are plenty for rules counted in days.
+ */
+export const touchAccessTime: SetAccessTime = (files, seconds) => {
+  execFileSync('touch', ['-a', '-c', '-d', `@${seconds}`, '--', ...files], {
+    stdio: 'ignore',
+    timeout: 30_000
+  })
+}
+
 export interface SettledUnitUse {
   /** Units in the target directory. */
   units: number
@@ -224,14 +243,17 @@ export interface SettledUnitUse {
  * not earlier than what its files say is left alone as well: times only ever
  * move back to what a build is known to have done.
  *
- * Modification times are handed back as read; Cargo compares them and must
- * find them unchanged.
+ * Only the access times of the unit's files are set, to the recorded time in
+ * whole seconds. A unit whose times cannot be set keeps looking recently
+ * used, which only keeps it longer.
  */
 export function settleUnitUse(options: {
   targetDirectory: string
   recorded: UnitUse
   restoredAt: number
+  setAccessTime?: SetAccessTime
 }): SettledUnitUse {
+  const setAccessTime = options.setAccessTime ?? touchAccessTime
   const result: SettledUnitUse = {units: 0, unused: 0, aged: 0}
   for (const relative of fingerprintDirectories(options.targetDirectory)) {
     const directory = path.join(options.targetDirectory, ...relative.split('/'))
@@ -243,16 +265,13 @@ export function settleUnitUse(options: {
     const known = options.recorded.get(relative)
     if (known === undefined || known >= use) continue
     try {
-      for (const name of readdirSync(directory)) {
-        const file = path.join(directory, name)
-        const metadata = lstatSync(file, {bigint: true})
-        if (!metadata.isFile()) continue
-        utimesSync(file, known / 1000, Number(metadata.mtimeNs) / 1e9)
-      }
+      const files = readdirSync(directory)
+        .map(name => path.join(directory, name))
+        .filter(file => lstatSync(file).isFile())
+      if (files.length > 0) setAccessTime(files, Math.floor(known / 1000))
       result.aged += 1
     } catch {
-      // A unit whose times cannot be set keeps looking recently used, which
-      // only keeps it longer.
+      // Left looking recently used.
     }
   }
   return result

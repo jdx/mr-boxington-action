@@ -102,8 +102,8 @@ job did not use N of the M build units in the target directory` says how many
 are waiting. This happens on Linux runners, after the post step has checked
 that reading a restored file moves its access time. On macOS and Windows
 runners, where that check fails, and with an mbx older than 2.0, the entry is
-saved as before. A target directory that was already there when the job
-started keeps its own times.
+saved as before, and so is a target directory that already held files when
+the job started.
 
 On Linux the archive is compressed on every processor the runner has, where
 `zstdmt` alone starts one worker per physical core; the archive it writes is
