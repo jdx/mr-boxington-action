@@ -134,12 +134,12 @@ import {
   type RegistryDownloads
 } from './target-cache.js'
 import {
-  accessTimesRecorded,
   describeSettledUnitUse,
   readUnitUse,
   recordUnitUse,
   removeUnitUse,
   settleUnitUse,
+  tracksUnitUse,
   writeUnitUse,
   type UnitUse
 } from './unit-use.js'
@@ -976,8 +976,11 @@ async function withoutMetadataDownloads(
 interface UnitUseAtSave {
   /** The last uses the restored entry carried. */
   recorded: UnitUse
-  /** Whether reading a file in the target directory moves its access time. */
-  accessTimes: boolean
+  /**
+   * Whether this save judges the units by their last use: on Linux, where a
+   * build's read of a restored file moves its access time.
+   */
+  tracked: boolean
 }
 
 /**
@@ -988,11 +991,11 @@ function beginUnitUse(targetDirectory: string): UnitUseAtSave {
   try {
     return {
       recorded: readUnitUse(targetDirectory),
-      accessTimes: accessTimesRecorded(targetDirectory)
+      tracked: tracksUnitUse(process.platform, targetDirectory)
     }
   } catch (error) {
     core.debug(`Could not read the build units' last use: ${String(error)}`)
-    return {recorded: new Map(), accessTimes: false}
+    return {recorded: new Map(), tracked: false}
   }
 }
 
@@ -1004,7 +1007,7 @@ function beginUnitUse(targetDirectory: string): UnitUseAtSave {
  */
 function settleRestoredUnitUse(targetDirectory: string, unitUse: UnitUseAtSave): void {
   const restoredAt = Number(core.getState(TARGET_RESTORED_AT_STATE))
-  if (!unitUse.accessTimes || !(restoredAt > 0)) return
+  if (!unitUse.tracked || !(restoredAt > 0)) return
   try {
     const settled = settleUnitUse({targetDirectory, recorded: unitUse.recorded, restoredAt})
     if (settled.units > 0) core.info(describeSettledUnitUse(settled))
@@ -1015,12 +1018,12 @@ function settleRestoredUnitUse(targetDirectory: string, unitUse: UnitUseAtSave):
 
 /**
  * Record each remaining unit's last use for the job that restores this entry.
- * Where access times are not recorded there is nothing true to say, and an
- * entry without the file starts its units from the next restore.
+ * Where last uses are not tracked there is nothing true to say, and an entry
+ * without the file starts its units from the next restore.
  */
 function finishUnitUse(targetDirectory: string, unitUse: UnitUseAtSave): void {
   try {
-    if (unitUse.accessTimes) writeUnitUse(targetDirectory, recordUnitUse(targetDirectory))
+    if (unitUse.tracked) writeUnitUse(targetDirectory, recordUnitUse(targetDirectory))
     else removeUnitUse(targetDirectory)
   } catch (error) {
     core.warning(`Could not record when the build units were last used: ${String(error)}`)
@@ -1141,7 +1144,10 @@ async function post(): Promise<void> {
     settleRestoredUnitUse(targetDirectory, unitUse)
     // The collection comes before the pruning: mbx takes Cargo's lock on a
     // profile before it removes a unit from it, and the pruning removes the
-    // lock file with the rest of what Cargo left beside `build`.
+    // lock file with the rest of what Cargo left beside `build`. mbx finds
+    // the target directory through the record a build left of it, which stays
+    // for the collection only where the units' last uses can be trusted;
+    // without it the collection leaves the target directory alone.
     const mbxCache = core.getState(TARGET_MBX_CACHE_STATE)
     if (mbxCache) {
       const toolDirectory = targetToolDirectory(process.env, homedir())
@@ -1151,7 +1157,7 @@ async function post(): Promise<void> {
             mbxCache,
             toolDirectory,
             process.platform,
-            pass === 'before-collection' ? [MBX_TARGET_RECORDS] : []
+            pass === 'before-collection' && unitUse.tracked ? [MBX_TARGET_RECORDS] : []
           ),
         collect: async () => {
           if (!mbx) throw new Error('the action recorded no mbx executable')

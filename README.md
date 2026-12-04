@@ -86,10 +86,11 @@ job has used it for about eight days, an older build of an executable after
 about two days, and any unit no job has used for a month
 (`MBX_TARGET_MAX_AGE`, `MBX_TARGET_MAX_EXECUTABLE_BUILDS`). The log line `This
 job did not use N of the M build units in the target directory` says how many
-are waiting. The post step checks first that reading a restored file moves its
-access time, which Linux runners do and macOS runners do not. Where it does
-not, with an mbx older than 2.0, and for a target directory that was already
-there when the job started, the entry is saved as before.
+are waiting. This happens on Linux runners, after the post step has checked
+that reading a restored file moves its access time. On macOS and Windows
+runners, where that check fails, and with an mbx older than 2.0, the entry is
+saved as before. A target directory that was already there when the job
+started keeps its own times.
 
 The action also sets `MBX_SHARE_OUT_DIR=0` for the job, so build scripts write
 their output inside `target/` where this payload carries it. With sharing on,

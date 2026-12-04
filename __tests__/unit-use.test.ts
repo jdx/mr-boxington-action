@@ -12,6 +12,7 @@ import {
   recordUnitUse,
   removeUnitUse,
   settleUnitUse,
+  tracksUnitUse,
   writeUnitUse
 } from '../src/unit-use.js'
 
@@ -278,5 +279,16 @@ describe('probing for access times', () => {
   it('reports none for a directory it cannot write', async () => {
     const root = await target()
     expect(accessTimesRecorded(path.join(root, 'absent'))).toBe(false)
+  })
+})
+
+describe('where last uses are tracked', () => {
+  it('is nowhere but Linux, and leaves other platforms’ directories untouched', async () => {
+    const root = await target()
+    expect(tracksUnitUse('darwin', root)).toBe(false)
+    expect(tracksUnitUse('win32', root)).toBe(false)
+    expect(tracksUnitUse('linux', path.join(root, 'absent'))).toBe(false)
+    expect(tracksUnitUse('linux', root)).toBe(accessTimesRecorded(root))
+    expect(await readdir(root)).toEqual([])
   })
 })

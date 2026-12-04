@@ -189,6 +189,18 @@ export function accessTimesRecorded(directory: string, now: number = Date.now())
   }
 }
 
+/**
+ * Whether this save judges build units by their last use. Only on Linux, where
+ * it has been followed through restores and builds: `tar` there gives every
+ * extracted file a new access time and a build's read then moves it. Other
+ * platforms differ in both halves (a `tar` that puts the saved access times
+ * back, a filesystem that defers or skips the update), so their entries are
+ * saved as they were before.
+ */
+export function tracksUnitUse(platform: NodeJS.Platform, targetDirectory: string): boolean {
+  return platform === 'linux' && accessTimesRecorded(targetDirectory)
+}
+
 export interface SettledUnitUse {
   /** Units in the target directory. */
   units: number
