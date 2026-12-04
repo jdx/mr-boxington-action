@@ -114,7 +114,7 @@ describe('reading a dep-info file', () => {
 })
 
 describe('reading build script output', () => {
-  it('finds watched paths and counts watched variables in both spellings', () => {
+  it('finds watched paths, indented ones too, and counts watched variables in both spellings', () => {
     const text = [
       'cargo:rerun-if-changed=build.rs',
       'cargo::rerun-if-changed=assets/a file.json',
@@ -122,11 +122,12 @@ describe('reading build script output', () => {
       'cargo::rerun-if-env-changed=BAR',
       'cargo:rustc-env=DATE=today',
       ' cargo:rerun-if-changed=indented',
+      '\tcargo::rerun-if-changed= padded \t',
       'warning: cargo:rerun-if-changed=quoted\r',
       ''
     ].join('\r\n')
     expect(parseBuildOutput(text)).toEqual({
-      paths: ['build.rs', 'assets/a file.json'],
+      paths: ['build.rs', 'assets/a file.json', 'indented', ' padded'],
       variables: 2
     })
   })
@@ -315,6 +316,8 @@ describe('build scripts', () => {
     const t = tree()
     buildScript(t, 'cargo:rustc-cfg=a\n', 'a')
     buildScript(t, 'cargo:rustc-cfg=b\n', 'b')
+    write(path.join(t.root, 'crates', 'a', 'Cargo.toml'), '[package]\nname = "a"\n')
+    write(path.join(t.root, 'crates', 'b', 'Cargo.toml'), '[package]\nname = "b"\n')
     const scan = scanInputs(
       options(t, {
         // An ignored file is not one of the package's files to Cargo.
@@ -324,6 +327,37 @@ describe('build scripts', () => {
     )
     expect(sorted(scan.withhold)).toEqual(['crates/a/build.rs'])
     expect(scan.buildScripts).toBe(2)
+  })
+
+  it.each([
+    ['include = ["src/**", "build.rs"]'],
+    ['include.workspace = true'],
+    ['include = { workspace = true }'],
+    ["'include'   = []"]
+  ])('withholds a script watching its whole package holding an ignored file when the manifest sets %s', line => {
+    const t = tree()
+    buildScript(t, 'cargo:rustc-cfg=a\n', 'a')
+    write(path.join(t.root, 'crates', 'a', 'Cargo.toml'), `[package]\nname = "a"\n${line}\n`)
+    const scan = scanInputs(
+      options(t, {untracked: ['target/', 'crates/a/ignored.bin'], untrackedNotIgnored: []})
+    )
+    expect(sorted(scan.withhold)).toEqual(['crates/a/build.rs'])
+  })
+
+  it('withholds a script watching its whole package holding an ignored file when the manifest cannot be read', () => {
+    const t = tree()
+    buildScript(t, 'cargo:rustc-cfg=a\n', 'a')
+    const scan = scanInputs(
+      options(t, {untracked: ['target/', 'crates/a/ignored.bin'], untrackedNotIgnored: []})
+    )
+    expect(sorted(scan.withhold)).toEqual(['crates/a/build.rs'])
+  })
+
+  it('reads no manifest for a script watching its whole package when the package holds nothing untracked', () => {
+    const t = tree()
+    buildScript(t, 'cargo:rustc-cfg=a\n', 'a')
+    const scan = scanInputs(options(t, {untracked: ['target/', 'crates/b/ignored.bin']}))
+    expect(scan.withhold.size).toBe(0)
   })
 
   it('skips the build script of a package from a registry', () => {

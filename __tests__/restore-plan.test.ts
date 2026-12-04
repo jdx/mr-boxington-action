@@ -41,6 +41,10 @@ import {SOURCE_TIMES_MANIFEST, type PreparedSourceTimes} from '../src/source-tim
 
 const made: string[] = []
 
+// The wrapper passes GNU tar's options, so these run only where that is the tar.
+const tarPath = findOnPath('tar', process.env.PATH)
+const gnuTar = tarPath !== undefined && tarVersion(tarPath).includes('GNU tar')
+
 function temp(): string {
   const directory = mkdtempSync(path.join(tmpdir(), 'restore-plan-'))
   made.push(directory)
@@ -516,7 +520,7 @@ describe('naming the members to tar', () => {
     ])
   })
 
-  it.skipIf(process.platform !== 'linux')('makes tar skip exactly the named members', () => {
+  it.skipIf(process.platform !== 'linux' || !gnuTar)('makes tar skip exactly the named members', () => {
     const base = temp()
     const workspace = path.join(base, 'work', 'repo')
     const tool = path.join(base, 'temp', 'tool')
@@ -673,7 +677,7 @@ describe('setting up a selective restore', () => {
     expect(tarVersion(path.join(t.root, 'absent', 'tar'))).toBe('')
   })
 
-  it.skipIf(process.platform !== 'linux')('recognizes the tar of a Linux runner', () => {
+  it.skipIf(process.platform !== 'linux' || !gnuTar)('recognizes the tar of a Linux runner', () => {
     const real = findOnPath('tar', process.env.PATH)
     if (!real) throw new Error('no tar')
     expect(tarVersion(real)).toContain('GNU tar')
@@ -698,6 +702,8 @@ describe('restoring with files left out', () => {
     env: NodeJS.ProcessEnv
     /** The `PATH` each call of the restore saw. */
     paths: (string | undefined)[]
+    /** The key each call of the restore was pinned to, if any. */
+    keys: (string | undefined)[]
     infos: string[]
     warnings: string[]
     run: (...results: (string | undefined | Error | (() => string | undefined))[]) => Promise<string | undefined>
@@ -731,6 +737,7 @@ describe('restoring with files left out', () => {
       },
       env: searchPath === null ? {} : {PATH: searchPath},
       paths: [],
+      keys: [],
       infos: [],
       warnings: [],
       run: async (...results) => {
@@ -740,8 +747,9 @@ describe('restoring with files left out', () => {
           workspace,
           targetDirectory: target,
           env: made.env,
-          restore: async () => {
+          restore: async key => {
             made.paths.push(made.env.PATH)
+            made.keys.push(key)
             const result = results[call++]
             if (result instanceof Error) throw result
             return typeof result === 'function' ? result() : result
@@ -784,6 +792,8 @@ describe('restoring with files left out', () => {
     expect(await j.run(new Error('tar exited with 2'), extracts(j, 'key'))).toBe('key')
     // The second time without the wrapper.
     expect(j.paths).toEqual([`${j.selective.wrapper.directory}${path.delimiter}/usr/bin`, '/usr/bin'])
+    // No entry is known after a failure, so the second restore uses the job's keys.
+    expect(j.keys).toEqual([undefined, undefined])
     expect(j.warnings).toEqual([
       'Selective restore: the restore failed (tar exited with 2); restoring the whole cache'
     ])
@@ -813,18 +823,21 @@ describe('restoring with files left out', () => {
     const j = job()
     expect(await j.run(undefined, undefined)).toBeUndefined()
     expect(j.paths).toEqual([`${j.selective.wrapper.directory}${path.delimiter}/usr/bin`, '/usr/bin'])
+    expect(j.keys).toEqual([undefined, undefined])
     expect(j.warnings).toEqual([])
     expect(j.infos).toEqual([
       'Selective restore: no cache was restored; trying again without leaving files out'
     ])
   })
 
-  it('restores the whole cache when the tree is not the one the plan was recorded for', async () => {
+  it('restores the same entry whole when the tree is not the one the plan was recorded for', async () => {
     const j = job()
     expect(await j.run(extracts(j, 'first', 'the times of another save'), extracts(j, 'second', 'the times of another save'))).toBe(
       'second'
     )
     expect(j.paths[1]).toBe('/usr/bin')
+    // Pinned to the entry the first restore found, so the two trees are one entry's.
+    expect(j.keys).toEqual([undefined, 'first'])
     expect(j.warnings).toEqual([
       'Selective restore: the restored cache is not the one the plan was recorded for; restoring the whole cache'
     ])
@@ -845,6 +858,7 @@ describe('restoring with files left out', () => {
     // treats the tree as restored, which it is.
     expect(await j.run(extracts(j, 'first', 'the times of another save'), undefined)).toBe('first')
     expect(j.paths).toEqual([`${j.selective.wrapper.directory}${path.delimiter}/usr/bin`, '/usr/bin'])
+    expect(j.keys).toEqual([undefined, 'first'])
     expect(j.env.PATH).toBe('/usr/bin')
     expect(j.warnings).toEqual([
       'Selective restore: the restored cache is not the one the plan was recorded for; restoring the whole cache',

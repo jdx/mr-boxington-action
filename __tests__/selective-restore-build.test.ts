@@ -126,7 +126,17 @@ function write(file: string, content: string): void {
 function git(cwd: string, ...args: string[]): string {
   return execFileSync(
     'git',
-    ['-c', 'user.name=test', '-c', 'user.email=test@example.invalid', '-c', 'core.hooksPath=/dev/null', ...args],
+    [
+      '-c',
+      'user.name=test',
+      '-c',
+      'user.email=test@example.invalid',
+      '-c',
+      'core.hooksPath=/dev/null',
+      '-c',
+      'commit.gpgsign=false',
+      ...args
+    ],
     {cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe']}
   )
 }

@@ -5,6 +5,7 @@ import {describe, expect, it, vi} from 'vitest'
 import {
   archiveMemoryDirectory,
   type ArchiveInMemoryDependencies,
+  cgroupHeadroomKb,
   defaultArchiveInMemoryDependencies,
   memAvailableKb,
   MIN_AVAILABLE_KB,
@@ -32,6 +33,9 @@ function fakeDeps(
     platform: 'linux',
     env: {RUNNER_TEMP: '/home/runner/work/_temp'},
     readMeminfo: vi.fn(async () => meminfo(8 * 1024 * 1024)),
+    readFile: vi.fn(async (file: string) => {
+      throw new Error(`ENOENT: ${file}`)
+    }),
     mkdtemp: vi.fn(async (prefix: string) => `${prefix}abc123`),
     readdir: vi.fn(async () => entries),
     remove: vi.fn(async () => {}),
@@ -121,6 +125,87 @@ describe('eligibility', () => {
     const deps = fakeDeps()
     expect(await archiveMemoryDirectory(deps)).toBe(PRIVATE)
     expect(deps.mkdtemp).toHaveBeenCalledWith('/dev/shm/mbx-cache-archive-')
+  })
+})
+
+describe('cgroup memory limit', () => {
+  const GIB = 1024 * 1024 * 1024
+  /** A `readFile` serving `files`, and failing for any other path. */
+  const serving =
+    (files: Record<string, string>) =>
+    async (file: string): Promise<string> => {
+      const text = files[file]
+      if (text === undefined) throw new Error(`ENOENT: ${file}`)
+      return text
+    }
+  const own = '0::/system.slice/job.scope\n'
+
+  it('finds no limit without cgroup files', async () => {
+    const deps = fakeDeps()
+    expect(await cgroupHeadroomKb(deps)).toBeUndefined()
+    expect(await archiveMemoryDirectory(deps)).toBe(PRIVATE)
+  })
+
+  it('finds no limit under cgroup v1, which has no 0:: line', async () => {
+    const deps = fakeDeps({readFile: serving({'/proc/self/cgroup': '4:memory:/docker/abc\n'})})
+    expect(await cgroupHeadroomKb(deps)).toBeUndefined()
+  })
+
+  it('finds no limit when every memory.max is max', async () => {
+    const deps = fakeDeps({
+      readFile: serving({
+        '/proc/self/cgroup': own,
+        '/sys/fs/cgroup/system.slice/job.scope/memory.max': 'max\n',
+        '/sys/fs/cgroup/system.slice/job.scope/memory.current': `${GIB}\n`,
+        '/sys/fs/cgroup/system.slice/memory.max': 'max\n',
+        '/sys/fs/cgroup/system.slice/memory.current': `${GIB}\n`
+      })
+    })
+    expect(await cgroupHeadroomKb(deps)).toBeUndefined()
+    expect(await archiveMemoryDirectory(deps)).toBe(PRIVATE)
+  })
+
+  it('stays on disk under a tight limit on its own cgroup', async () => {
+    const deps = fakeDeps({
+      readFile: serving({
+        '/proc/self/cgroup': own,
+        '/sys/fs/cgroup/system.slice/job.scope/memory.max': `${7 * GIB}\n`,
+        '/sys/fs/cgroup/system.slice/job.scope/memory.current': `${4 * GIB}\n`,
+        '/sys/fs/cgroup/system.slice/memory.max': 'max\n'
+      })
+    })
+    expect(await cgroupHeadroomKb(deps)).toBe(3 * 1024 * 1024)
+    expect(await archiveMemoryDirectory(deps)).toBeUndefined()
+    expect(deps.mkdtemp).not.toHaveBeenCalled()
+    expect(deps.debug).toHaveBeenCalledWith(
+      `Cache archive stays on disk: only ${3 * 1024 * 1024} kB below the cgroup's memory limit`
+    )
+  })
+
+  it('stays on disk under a tight limit on an ancestor', async () => {
+    const deps = fakeDeps({
+      readFile: serving({
+        '/proc/self/cgroup': own,
+        '/sys/fs/cgroup/system.slice/job.scope/memory.max': `${64 * GIB}\n`,
+        '/sys/fs/cgroup/system.slice/job.scope/memory.current': `${GIB}\n`,
+        '/sys/fs/cgroup/system.slice/memory.max': `${6 * GIB}\n`,
+        '/sys/fs/cgroup/system.slice/memory.current': `${3 * GIB}\n`
+      })
+    })
+    expect(await cgroupHeadroomKb(deps)).toBe(3 * 1024 * 1024)
+    expect(await archiveMemoryDirectory(deps)).toBeUndefined()
+  })
+
+  it('reads the root of a namespaced cgroup and accepts room for 4 GiB', async () => {
+    const deps = fakeDeps({
+      readFile: serving({
+        '/proc/self/cgroup': '0::/\n',
+        '/sys/fs/cgroup/memory.max': `${12 * GIB}\n`,
+        '/sys/fs/cgroup/memory.current': `${8 * GIB}\n`
+      })
+    })
+    expect(await cgroupHeadroomKb(deps)).toBe(MIN_AVAILABLE_KB)
+    expect(await archiveMemoryDirectory(deps)).toBe(PRIVATE)
   })
 })
 

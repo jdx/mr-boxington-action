@@ -197,10 +197,12 @@ export function planWarm(
     }
     const earlier = byRealPath.get(resolved.file)
     if (earlier) {
-      earlier.ranges = earlier.ranges.concat(entry.ranges)
+      // In place: copying the list for every repeat of a file is quadratic.
+      for (const range of entry.ranges) earlier.ranges.push(range)
       return
     }
-    const file = {path: entry.path, file: resolved.file, size: entry.size, ranges: entry.ranges}
+    // A copy, so that adding to it leaves the parsed map as it was.
+    const file = {path: entry.path, file: resolved.file, size: entry.size, ranges: [...entry.ranges]}
     byRealPath.set(resolved.file, file)
     planned.push({file, rank: rank(entry.path, parsed.map.driver), order})
   })

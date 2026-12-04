@@ -613,24 +613,37 @@ function readManifest(
 
 /**
  * For each recorded file that is no longer a tracked file on disk, the
- * nearest directory at or above its place that holds a tracked file. A
- * package's manifest is such a file, so the directory is inside the package
- * the file was deleted from.
+ * nearest directory at or above its place that holds a tracked file, and the
+ * tracked `Cargo.toml` nearest above it. A package's manifest is such a file,
+ * so the directory is inside the package the file was deleted from. The
+ * package's `include` or `exclude` can leave that directory's other files out
+ * of what Cargo lists for the package, but never its manifest, so a build
+ * script that watches its whole package sees the deletion through it.
  */
-function directoriesMissingFiles(manifest: SourceTimesRecords, files: Entry[]): Set<string> {
+function missingFiles(
+  manifest: SourceTimesRecords,
+  files: Entry[]
+): {dirs: Set<string>; manifests: Set<string>} {
   const present = new Set<string>()
   const holdingFiles = new Set<string>()
   for (const entry of files) {
     present.add(entry.key)
     holdingFiles.add(path.posix.dirname(entry.key))
   }
-  const missing = new Set<string>()
+  const dirs = new Set<string>()
+  const manifests = new Set<string>()
   for (const key of manifest.files.keys()) {
     if (present.has(key)) continue
+    let holding = false
     let dir = path.posix.dirname(key)
     for (;;) {
-      if (holdingFiles.has(dir)) {
-        missing.add(dir)
+      if (!holding && holdingFiles.has(dir)) {
+        dirs.add(dir)
+        holding = true
+      }
+      const cargoManifest = dir === '.' ? 'Cargo.toml' : `${dir}/Cargo.toml`
+      if (present.has(cargoManifest)) {
+        manifests.add(cargoManifest)
         break
       }
       const parent = path.posix.dirname(dir)
@@ -638,7 +651,7 @@ function directoriesMissingFiles(manifest: SourceTimesRecords, files: Entry[]): 
       dir = parent
     }
   }
-  return missing
+  return {dirs, manifests}
 }
 
 /**
@@ -697,7 +710,9 @@ function applyTimes(
   known: (kind: 'files' | 'dirs', entry: Entry) => string | undefined,
   keepAfter: boolean
 ): Applied {
-  const missing = manifest ? directoriesMissingFiles(manifest, tracked.files) : new Set<string>()
+  const missing = manifest
+    ? missingFiles(manifest, tracked.files)
+    : {dirs: new Set<string>(), manifests: new Set<string>()}
   const applied: Applied = {
     files: new Map(),
     dirs: new Map(),
@@ -740,7 +755,8 @@ function applyTimes(
         usableSeconds(record.seconds, manifest.at) &&
         record.size === size &&
         record.digest === current &&
-        !missing.has(path.posix.dirname(entry.key))
+        !missing.dirs.has(path.posix.dirname(entry.key)) &&
+        !missing.manifests.has(entry.key)
       const seconds = keep ? record.seconds : stamp
       if (set(entry, seconds)) applied.filesSet++
       applied.files.set(entry.key, [current, size, seconds])

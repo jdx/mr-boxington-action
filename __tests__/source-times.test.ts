@@ -924,10 +924,38 @@ describe('restoring source times', () => {
     // `data` is gone, so the nearest directory holding a tracked file is the root.
     expect(mtimeNs(path.join(repo, 'Cargo.toml'))).toBe(ns(LATER))
     expect(mtimeNs(path.join(repo, '.gitignore'))).toBe(ns(LATER))
+    // The manifest of the package `b.txt` was deleted from.
+    expect(mtimeNs(path.join(repo, 'pkg/Cargo.toml'))).toBe(ns(LATER))
     // Elsewhere nothing changed.
-    expect(mtimeNs(path.join(repo, 'pkg/Cargo.toml'))).toBe(ns(SAVED))
     expect(mtimeNs(path.join(repo, 'src/lib.rs'))).toBe(ns(SAVED))
     expect(mtimeNs(path.join(repo, 'src'))).toBe(ns(SAVED))
+  })
+
+  it("stamps the manifest of the package a file was deleted from, even far above it", () => {
+    const {repo} = repository()
+    write(repo, 'pkg/Cargo.toml', '[package]\n')
+    write(repo, 'pkg/build.rs', 'fn main() {}\n')
+    write(repo, 'pkg/assets/deep/a.txt', 'a\n')
+    write(repo, 'pkg/assets/deep/b.txt', 'b\n')
+    write(repo, 'other/Cargo.toml', '[package]\n')
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-q', '-m', 'more')
+    stampSourceTimes(dependencies(repo, SAVED).deps)
+    recordSourceTimes(dependencies(repo, SAVED).deps)
+
+    git(repo, 'rm', '-q', 'pkg/assets/deep/b.txt')
+    checkout(repo)
+    const {deps, warn} = dependencies(repo, LATER)
+    stampSourceTimes(deps)
+    expect(warn).not.toHaveBeenCalled()
+    // `exclude` or `include` can leave `a.txt` out of Cargo's list of the
+    // package's files, but never its manifest.
+    expect(mtimeNs(path.join(repo, 'pkg/assets/deep/a.txt'))).toBe(ns(LATER))
+    expect(mtimeNs(path.join(repo, 'pkg/Cargo.toml'))).toBe(ns(LATER))
+    // Only the nearest manifest, and nothing else in the package.
+    expect(mtimeNs(path.join(repo, 'Cargo.toml'))).toBe(ns(SAVED))
+    expect(mtimeNs(path.join(repo, 'pkg/build.rs'))).toBe(ns(SAVED))
+    expect(mtimeNs(path.join(repo, 'other/Cargo.toml'))).toBe(ns(SAVED))
   })
 
   it('touches nothing when the target directory held files before the restore', () => {

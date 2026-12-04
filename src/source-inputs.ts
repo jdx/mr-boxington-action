@@ -189,12 +189,33 @@ export function parseBuildOutput(text: string): {paths: string[]; variables: num
   const paths: string[] = []
   let variables = 0
   for (const raw of text.split('\n')) {
-    const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw
+    // Cargo trims each line before it looks for a directive, so an indented
+    // directive counts and a path loses its trailing spaces but keeps its
+    // leading ones.
+    const line = raw.trim()
     const changed = /^cargo::?rerun-if-changed=(.*)$/.exec(line)
     if (changed) paths.push(changed[1] ?? '')
     else if (/^cargo::?rerun-if-env-changed=/.test(line)) variables++
   }
   return {paths, variables}
+}
+
+/**
+ * Whether a package manifest sets `include`, which makes Cargo list the
+ * package's files by walking its directory instead of asking git, or
+ * undefined when the manifest cannot be read. The test is textual and errs
+ * towards yes: any `include` key, in any table and in any spelling TOML
+ * allows (`include = [...]`, `include.workspace = true`, a quoted key, an
+ * inline table, a dotted `package.include`), counts.
+ */
+export function setsInclude(manifest: string): boolean | undefined {
+  let text: string
+  try {
+    text = readFileSync(manifest, 'utf8')
+  } catch {
+    return undefined
+  }
+  return /(^|[\s{,.])["']?include["']?[ \t]*[=.]/m.test(text)
 }
 
 export function isBelow(key: string, directory: string): boolean {
@@ -330,8 +351,12 @@ export function scanInputs(options: InputScanOptions): InputScan {
     if (covered && root !== undefined) {
       const {paths, variables} = parseBuildOutput(readFileSync(file, 'utf8'))
       if (paths.length === 0 && variables === 0) {
-        // Cargo watches the whole package: every file git does not ignore.
-        covered = !untrackedNotIgnored.some(entry => isBelow(entry, root))
+        // Cargo watches the whole package: every file git does not ignore,
+        // or with `include` every file that matches it, ignored or not.
+        covered =
+          !untrackedNotIgnored.some(entry => isBelow(entry, root)) &&
+          (!untracked.some(entry => isBelow(entry, root)) ||
+            setsInclude(path.join(options.root, root, 'Cargo.toml')) === false)
       }
       for (const watched of paths) {
         const key = keyOf(watched, root)

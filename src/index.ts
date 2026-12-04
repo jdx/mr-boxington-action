@@ -724,10 +724,15 @@ async function main(): Promise<void> {
     message => core.debug(message)
   )
   const memoryDirectory = await archiveMemoryDirectory(archiveDeps)
-  const restoreEntry = (): Promise<string | undefined> =>
+  // With a key, that entry alone: a selective restore that restores whole
+  // again must get the entry it already extracted, not a newer one.
+  const restoreEntry = (key?: string): Promise<string | undefined> =>
     restoreArchiveInMemory(
       memoryDirectory,
-      () => cache.restoreCache(cachePaths, primaryKey, restoreKeys),
+      () =>
+        key === undefined
+          ? cache.restoreCache(cachePaths, primaryKey, restoreKeys)
+          : cache.restoreCache(cachePaths, key),
       archiveDeps
     )
   let restoredKey: string | undefined

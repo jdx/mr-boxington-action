@@ -881,7 +881,8 @@ export function prepareSelectiveRestore(deps: {
  * Restores the cache with the wrapper first on `PATH`, and restores it again
  * whole whenever the result is in doubt: the restore threw or restored
  * nothing, or the tree it produced is not the one the plan was recorded for.
- * `restore` extracts over what is there, so a second call completes the tree.
+ * `restore` extracts over what is there, so a second call completes the tree,
+ * as long as it restores the same entry.
  * The wrapper is left for the caller to remove, once nothing that looked `tar`
  * up while it was on `PATH` can still be about to run it.
  */
@@ -890,7 +891,11 @@ export async function restoreLeavingOut(deps: {
   workspace: string
   targetDirectory: string
   env: NodeJS.ProcessEnv
-  restore: () => Promise<string | undefined>
+  /**
+   * Restores the entry for the job's keys, or with `key` that entry alone,
+   * with no restore keys.
+   */
+  restore: (key?: string) => Promise<string | undefined>
   info: (message: string) => void
   warn: (message: string) => void
 }): Promise<string | undefined> {
@@ -925,7 +930,9 @@ export async function restoreLeavingOut(deps: {
       'Selective restore: the restored cache is not the one the plan was recorded for; ' +
         'restoring the whole cache'
     )
-    const whole = await deps.restore()
+    // The same entry again: the job's keys could now find a newer one, whose
+    // files would land among the first tree's.
+    const whole = await deps.restore(restored)
     if (whole !== undefined) return whole
     // The entry was there a moment ago and is not now, so what is on disk is
     // the first restore's tree, with files left out by a plan recorded for

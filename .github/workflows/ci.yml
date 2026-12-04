@@ -192,6 +192,7 @@ jobs:
           EXPECT_SAVED: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
         run: node .github/e2e/selective-restore.mjs check
       - name: Delete this run's cache entries
+        if: ${{ !cancelled() }}
         env:
           GH_TOKEN: ${{ github.token }}
           PRIMARY_KEY: ${{ steps.mbx.outputs.cache-primary-key }}

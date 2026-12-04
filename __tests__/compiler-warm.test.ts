@@ -176,14 +176,14 @@ describe('planning', () => {
     const sysroot = await sysrootWith({'lib/real': 100})
     await symlink(path.join(sysroot, 'lib', 'real'), path.join(sysroot, 'lib', 'alias'))
     const whole = Array.from({length: 1000}, () => [0, 100])
-    const plan = planWarm(
-      parsed([
-        {path: 'lib/real', size: 100, ranges: whole},
-        {path: 'lib/real', size: 100, ranges: whole},
-        {path: 'lib/alias', size: 100, ranges: whole}
-      ]),
-      sysroot
-    )
+    const map = parsed([
+      {path: 'lib/real', size: 100, ranges: whole},
+      {path: 'lib/real', size: 100, ranges: whole},
+      {path: 'lib/alias', size: 100, ranges: whole}
+    ])
+    const plan = planWarm(map, sysroot)
+    // Planning leaves the parsed map as it was.
+    expect(map.map.files.map(file => file.ranges.length)).toEqual([1000, 1000, 1000])
     expect(plan.files.map(file => file.path)).toEqual(['lib/real'])
     expect(plan.files[0]?.ranges).toEqual([[0, 100]])
     expect(plan.bytes).toBe(100)

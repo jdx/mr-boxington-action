@@ -20,6 +20,8 @@ export interface ArchiveInMemoryDependencies {
   env: NodeJS.ProcessEnv
   /** Reads `/proc/meminfo`; may throw. */
   readMeminfo: () => Promise<string>
+  /** Reads a file such as `/proc/self/cgroup` or a cgroup's `memory.max`; may throw. */
+  readFile: (file: string) => Promise<string>
   /** Creates a private directory whose name starts with `prefix`; may throw. */
   mkdtemp: (prefix: string) => Promise<string>
   readdir: (directory: string) => Promise<string[]>
@@ -37,6 +39,7 @@ export function defaultArchiveInMemoryDependencies(
     platform: process.platform,
     env: process.env,
     readMeminfo: () => readFile('/proc/meminfo', 'utf8'),
+    readFile: file => readFile(file, 'utf8'),
     mkdtemp: prefix => mkdtemp(prefix),
     readdir: directory => readdir(directory),
     remove: directory => rm(directory, {recursive: true, force: true}),
@@ -49,6 +52,45 @@ export function defaultArchiveInMemoryDependencies(
 export function memAvailableKb(meminfo: string): number | undefined {
   const match = /^MemAvailable:\s*(\d+)\s*kB\s*$/m.exec(meminfo)
   return match ? Number(match[1]) : undefined
+}
+
+/**
+ * The least memory (in kB) the process's cgroup and its ancestors can still
+ * take before one of them hits its `memory.max`, or undefined when none has a
+ * limit that can be read. tmpfs pages count against the cgroup that wrote
+ * them, so in a container with a memory limit an archive in memory can get
+ * the step killed while `MemAvailable` shows the whole host's memory.
+ * Without cgroup v2, a limit is not looked for.
+ */
+export async function cgroupHeadroomKb(
+  deps: Pick<ArchiveInMemoryDependencies, 'readFile'>
+): Promise<number | undefined> {
+  let own: string | undefined
+  try {
+    own = /^0::(\/.*)$/m.exec(await deps.readFile('/proc/self/cgroup'))?.[1]
+  } catch {
+    return undefined
+  }
+  if (own === undefined) return undefined
+  const readNumber = async (file: string): Promise<number | undefined> => {
+    try {
+      const text = (await deps.readFile(file)).trim()
+      return /^\d+$/.test(text) ? Number(text) : undefined
+    } catch {
+      return undefined
+    }
+  }
+  let least: number | undefined
+  for (let cgroup = path.posix.normalize(own); ; cgroup = path.posix.dirname(cgroup)) {
+    const directory = `/sys/fs/cgroup${cgroup === '/' ? '' : cgroup}`
+    const max = await readNumber(`${directory}/memory.max`)
+    const current = max === undefined ? undefined : await readNumber(`${directory}/memory.current`)
+    if (max !== undefined && current !== undefined) {
+      const headroom = Math.max(0, max - current) / 1024
+      if (least === undefined || headroom < least) least = headroom
+    }
+    if (cgroup === '/') return least
+  }
 }
 
 /**
@@ -75,6 +117,13 @@ export async function archiveMemoryDirectory(
   }
   if (available < MIN_AVAILABLE_KB) {
     deps.debug(`Cache archive stays on disk: only ${available} kB of memory available`)
+    return undefined
+  }
+  const headroom = await cgroupHeadroomKb(deps)
+  if (headroom !== undefined && headroom < MIN_AVAILABLE_KB) {
+    deps.debug(
+      `Cache archive stays on disk: only ${Math.floor(headroom)} kB below the cgroup's memory limit`
+    )
     return undefined
   }
   try {
