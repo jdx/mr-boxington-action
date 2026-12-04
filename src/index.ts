@@ -75,7 +75,6 @@ import {
   type CarriedRestore,
   type CarryPlan
 } from './carried.js'
-import {DEPENDENCY_NAMES_FILE, packagesForPruning} from './cargo-packages.js'
 import {withCompressionWrapper, writeCompressionWrapper} from './compression-threads.js'
 import {raiseDirtyPageLimits} from './dirty-limits.js'
 import {
@@ -1062,25 +1061,17 @@ async function post(): Promise<void> {
       return
     }
     const cargoHome = process.env.CARGO_HOME || path.join(homedir(), '.cargo')
-    const toolDirectory = targetToolDirectory(process.env, homedir())
     const started = Date.now()
-    const metadata = await packagesForPruning({
-      file: path.join(toolDirectory, DEPENDENCY_NAMES_FILE),
-      workspaceMetadata: () =>
-        capture('cargo', ['metadata', '--format-version', '1', '--no-deps'], cargoWorkspace),
-      fullMetadata: () =>
-        withoutMetadataDownloads(cargoHome, () =>
-          capture('cargo', ['metadata', '--format-version', '1'], cargoWorkspace)
-        ),
-      info: message => core.info(message),
-      warn: message => core.warning(message)
-    })
+    const metadata = await withoutMetadataDownloads(cargoHome, () =>
+      capture('cargo', ['metadata', '--format-version', '1'], cargoWorkspace)
+    )
     const listed = Date.now()
     await pruneCargoTargetCache(targetDirectory, cargoHome, metadata)
     const dehydrated = await dehydrateMbxShimBinaries(targetDirectory)
     if (dehydrated > 0) core.info(`Omitted ${dehydrated} mbx build-script shim binaries`)
     const mbxCache = core.getState(TARGET_MBX_CACHE_STATE)
     if (mbxCache) {
+      const toolDirectory = targetToolDirectory(process.env, homedir())
       await prepareCarriedIncrementalState({
         reduce: () => reduceMbxCacheToIncremental(mbxCache, toolDirectory),
         collect: async () => {

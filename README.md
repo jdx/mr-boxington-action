@@ -71,19 +71,10 @@ installed mbx after restore; tiny launchers and Cargo freshness timestamps
 remain intact. When `version` pins an exact release, the archive also carries
 one mbx executable so later warm jobs avoid a separate release download.
 
-To tell unrelated Cargo state from the build's own, the post step needs the
-names of the workspace's packages and of every dependency. `cargo metadata`
-gives them, but to list the dependencies it downloads every package it names,
-including those only another platform builds, and the step then removes those
-again. So the dependencies' names are kept in the saved entry with a hash of
-`Cargo.lock` and of every `Cargo.toml` in the workspace. While those files and
-the workspace's members stay the same, a later save asks Cargo only for the
-workspace's own packages, which downloads nothing. A change to any of them, or
-a dependency that lives in a directory outside the workspace, brings the full
-listing back. On Linux the archive is compressed on
-every processor the runner has, where `zstdmt` alone starts one worker per
-physical core. The step's last lines say how long it spent listing packages,
-preparing the cache, and archiving and uploading it.
+On Linux the archive is compressed on every processor the runner has, where
+`zstdmt` alone starts one worker per physical core; the archive it writes is
+the same. The step's last line says how long it spent listing Cargo's
+packages, preparing the cache, and archiving and uploading it.
 
 The action also sets `MBX_SHARE_OUT_DIR=0` for the job, so build scripts write
 their output inside `target/` where this payload carries it. With sharing on,
