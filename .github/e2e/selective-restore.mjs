@@ -84,10 +84,11 @@ function built(tree) {
 
 /**
  * The files of mbx's incremental state for one crate that a restore can leave
- * out: those with content and no second name. An empty lock file costs nothing
- * to restore, and a file that is also linked into `target` (the crate's
- * metadata) is restored with the library it belongs to, so the plan names
- * neither and a selective restore brings both back.
+ * out: those with content and no second name when the tree was saved. An empty
+ * lock file costs nothing to restore, and the crate's metadata is also linked
+ * into `target`, so the plan does not name it. The state has a cache entry of
+ * its own, so here it comes back with that entry as a file with one name, and
+ * is told apart by its name instead.
  */
 function stateFiles(crate) {
   const cache = process.env.MBX_CACHE_DIR
@@ -101,7 +102,7 @@ function stateFiles(crate) {
         if (!directory.name.startsWith(`${crate}-`)) continue
         for (const file of files(path.join(hashed, bucket.name, directory.name))) {
           const stats = statSync(file)
-          if (stats.size > 0 && stats.nlink === 1) found.push(file)
+          if (stats.size > 0 && stats.nlink === 1 && path.basename(file) !== 'metadata.rmeta') found.push(file)
         }
       }
     }
