@@ -408,7 +408,7 @@ export function generatedKey(
   return `${os}-${arch}-mbx-${generation}-${toolchain}-${sha}`
 }
 
-const MAX_CACHE_KEY_LENGTH = 512
+export const MAX_CACHE_KEY_LENGTH = 512
 
 /** Resolve the primary key while keeping generated restore prefixes shareable. */
 export function primaryCacheKey(
@@ -673,4 +673,25 @@ export function isSameRepositoryPullRequest(pullRequest?: PullRequestRepositorie
  */
 export function cargoTargetDirectory(workingDirectory: string, cwd = process.cwd()): string {
   return path.resolve(cwd, workingDirectory.trim() || '.', 'target')
+}
+
+/** When each part of saving the `target` payload ended, in milliseconds. */
+export interface SaveTimes {
+  started: number
+  /** Cargo's packages are known. */
+  listed: number
+  /** The tree is pruned and its records are written. */
+  prepared: number
+  /** The archive is made and uploaded. */
+  saved: number
+}
+
+/** A line for the log saying where the save step's time went. */
+export function describeSaveTimes(times: SaveTimes): string {
+  const seconds = (from: number, to: number): string => `${(Math.max(0, to - from) / 1000).toFixed(1)} s`
+  return (
+    `Save step: ${seconds(times.started, times.listed)} listing Cargo's packages, ` +
+    `${seconds(times.listed, times.prepared)} preparing the cache, ` +
+    `${seconds(times.prepared, times.saved)} archiving and uploading it`
+  )
 }

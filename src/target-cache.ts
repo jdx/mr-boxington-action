@@ -27,6 +27,15 @@ interface KeepSets {
   registry: Set<string>
 }
 
+/**
+ * The `cargo metadata` arguments whose `packages` the keep sets are built
+ * from. Without `--all-features` Cargo leaves out optional dependencies that
+ * only a non-default feature enables, and a job that builds with such a
+ * feature would lose their saved state and compile them again after every
+ * restore, along with every crate that depends on them.
+ */
+export const CARGO_METADATA_ARGS = ['metadata', '--format-version', '1', '--all-features']
+
 function crateName(name: string): string {
   return name.replaceAll('-', '_')
 }
@@ -517,6 +526,69 @@ export async function removeRegistryDownloadsSince(
         continue
       }
       for (const name of added) await removeDownloaded(path.join(indexDirectory, name))
+    }
+  }
+  return removed.size
+}
+
+/**
+ * The names under `git/db` and the revision names under each
+ * `git/checkouts/<name>` of a Cargo home. A missing directory at any level
+ * records nothing.
+ */
+export interface GitDownloads {
+  db: Set<string>
+  checkouts: Map<string, Set<string>>
+}
+
+async function gitCheckoutNames(checkouts: string): Promise<string[]> {
+  const names: string[] = []
+  for (const name of (await namesIn(checkouts)) ?? []) {
+    if (await directoryExists(path.join(checkouts, name))) names.push(name)
+  }
+  return names
+}
+
+export async function snapshotGitDownloads(cargoHome: string): Promise<GitDownloads> {
+  const checkouts = path.join(cargoHome, 'git', 'checkouts')
+  const snapshot: GitDownloads = {
+    db: new Set((await namesIn(path.join(cargoHome, 'git', 'db'))) ?? []),
+    checkouts: new Map()
+  }
+  for (const name of await gitCheckoutNames(checkouts)) {
+    snapshot.checkouts.set(name, new Set((await namesIn(path.join(checkouts, name))) ?? []))
+  }
+  return snapshot
+}
+
+/**
+ * Remove every `git/db/<name>` and every `git/checkouts/<name>/<rev>` that
+ * `before` did not record, including whole `git/checkouts/<name>` directories
+ * that did not exist then. A `git/db/<name>` that existed is left alone even if
+ * more was fetched into it. Returns how many git sources were removed,
+ * counting a database and its checkouts as one.
+ */
+export async function removeGitDownloadsSince(cargoHome: string, before: GitDownloads): Promise<number> {
+  const removed = new Set<string>()
+  const db = path.join(cargoHome, 'git', 'db')
+  for (const name of (await namesIn(db)) ?? []) {
+    if (before.db.has(name)) continue
+    removed.add(name)
+    await removeDownloaded(path.join(db, name))
+  }
+  const checkouts = path.join(cargoHome, 'git', 'checkouts')
+  for (const name of await gitCheckoutNames(checkouts)) {
+    const directory = path.join(checkouts, name)
+    const known = before.checkouts.get(name)
+    if (!known) {
+      removed.add(name)
+      await removeDownloaded(directory)
+      continue
+    }
+    for (const revision of (await namesIn(directory)) ?? []) {
+      if (known.has(revision)) continue
+      removed.add(name)
+      await removeDownloaded(path.join(directory, revision))
     }
   }
   return removed.size

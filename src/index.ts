@@ -7,7 +7,7 @@ import {createHash, randomUUID} from 'node:crypto'
 import {access, chmod, copyFile, mkdir, readFile, stat} from 'node:fs/promises'
 import {spawn} from 'node:child_process'
 import {constants, existsSync, readFileSync} from 'node:fs'
-import {homedir, tmpdir} from 'node:os'
+import {availableParallelism, homedir, tmpdir} from 'node:os'
 import path from 'node:path'
 import {flushed, runStep} from './exit.js'
 import {
@@ -17,6 +17,7 @@ import {
   carriedStateCollectionEnv,
   cacheRevision,
   canReuseCachedMbx,
+  describeSaveTimes,
   callingCard,
   type CallingCardRow,
   cargoTargetDirectory,
@@ -74,7 +75,13 @@ import {
   type CarriedRestore,
   type CarryPlan
 } from './carried.js'
+import {withCompressionWrapper, writeCompressionWrapper} from './compression-threads.js'
 import {raiseDirtyPageLimits} from './dirty-limits.js'
+import {
+  restoreIncrementalEntry,
+  saveIncrementalEntry,
+  saveWithoutIncremental
+} from './incremental-entry.js'
 import {
   PLAN_ERROR,
   describeSelection,
@@ -122,6 +129,7 @@ import {
   type ObjectsCachePaths
 } from './objects-cache.js'
 import {
+  CARGO_METADATA_ARGS,
   MBX_TARGET_RECORDS,
   dehydrateMbxShimBinaries,
   hasReusableCargoTarget,
@@ -129,8 +137,11 @@ import {
   pruneCargoTargetCache,
   prepareCarriedIncrementalState,
   reduceMbxCacheToIncremental,
+  removeGitDownloadsSince,
   removeRegistryDownloadsSince,
+  snapshotGitDownloads,
   snapshotRegistryDownloads,
+  type GitDownloads,
   type RegistryDownloads
 } from './target-cache.js'
 import {
@@ -763,6 +774,23 @@ async function main(): Promise<void> {
     } else {
       restoredKey = await restoreEntry()
     }
+    if (restoredKey && targetSettings?.cacheDirectory) {
+      await restoreIncrementalEntry({
+        mbxCache: targetSettings.cacheDirectory,
+        restoredKey,
+        targetDirectory,
+        selective,
+        env: process.env,
+        restore: (paths, key) =>
+          restoreArchiveInMemory(
+            memoryDirectory,
+            () => cache.restoreCache(paths, key),
+            archiveDeps
+          ),
+        info: message => core.info(message),
+        warn: message => core.warning(message)
+      })
+    }
     if (warm && warmDirectory) {
       const started = await warm
       core.saveState(COMPILER_PAGES_DIRECTORY_STATE, warmDirectory)
@@ -940,34 +968,44 @@ async function saveWarmMap(): Promise<void> {
 }
 
 /**
- * Run `cargo metadata` and then remove the crates it downloaded and unpacked.
- * It fetches every package in the lockfile for every platform, and those are
- * not the build's to carry. A failure to tidy up only costs entry size, so it
- * warns rather than hiding the metadata result or error.
+ * Run `cargo metadata` and then remove the crates and git sources it
+ * downloaded. It fetches every package in the lockfile for every platform and
+ * feature, and those are not the build's to carry. A failure to tidy up only
+ * costs entry size, so it warns rather than hiding the metadata result or
+ * error.
  */
 async function withoutMetadataDownloads(
   cargoHome: string,
   run: () => Promise<string>
 ): Promise<string> {
-  let before: RegistryDownloads | undefined
+  let before: {registry: RegistryDownloads; git: GitDownloads} | undefined
   try {
-    before = await snapshotRegistryDownloads(cargoHome)
+    before = {
+      registry: await snapshotRegistryDownloads(cargoHome),
+      git: await snapshotGitDownloads(cargoHome)
+    }
   } catch (error) {
-    core.warning(`Could not list the crates in ${cargoHome} before cargo metadata: ${String(error)}`)
+    core.warning(`Could not list the downloads in ${cargoHome} before cargo metadata: ${String(error)}`)
   }
   try {
     return await run()
   } finally {
     if (before) {
       try {
-        const removed = await removeRegistryDownloadsSince(cargoHome, before)
-        if (removed > 0) {
+        const crates = await removeRegistryDownloadsSince(cargoHome, before.registry)
+        if (crates > 0) {
           core.info(
-            `Removed ${removed} ${removed === 1 ? 'crate' : 'crates'} that cargo metadata downloaded and the build did not use`
+            `Removed ${crates} ${crates === 1 ? 'crate' : 'crates'} that cargo metadata downloaded and the build did not use`
+          )
+        }
+        const sources = await removeGitDownloadsSince(cargoHome, before.git)
+        if (sources > 0) {
+          core.info(
+            `Removed ${sources} git ${sources === 1 ? 'source' : 'sources'} that cargo metadata fetched and the build did not use`
           )
         }
       } catch (error) {
-        core.warning(`Could not remove the crates cargo metadata downloaded: ${String(error)}`)
+        core.warning(`Could not remove what cargo metadata downloaded: ${String(error)}`)
       }
     }
   }
@@ -1135,9 +1173,26 @@ async function post(): Promise<void> {
       return
     }
     const cargoHome = process.env.CARGO_HOME || path.join(homedir(), '.cargo')
-    const metadata = await withoutMetadataDownloads(cargoHome, () =>
-      capture('cargo', ['metadata', '--format-version', '1'], cargoWorkspace)
-    )
+    const started = Date.now()
+    const metadata = await withoutMetadataDownloads(cargoHome, async () => {
+      try {
+        return await capture('cargo', CARGO_METADATA_ARGS, cargoWorkspace)
+      } catch (error) {
+        // Listing every feature can need a crate the build never fetched, from
+        // a registry this job cannot reach. The default features are what the
+        // save listed before, and a save that keeps less beats no save.
+        core.warning(
+          `cargo metadata --all-features failed (${String(error)}); ` +
+            'keeping only the dependencies of the default features, so a build with other features compiles theirs again after a restore'
+        )
+        return capture(
+          'cargo',
+          CARGO_METADATA_ARGS.filter(argument => argument !== '--all-features'),
+          cargoWorkspace
+        )
+      }
+    })
+    const listed = Date.now()
     // Before pruning, which removes every file at the target root.
     const unitUse = beginUnitUse(targetDirectory)
     // Before `mbx gc`, which judges each unit by when a build last used it.
@@ -1219,8 +1274,19 @@ async function post(): Promise<void> {
             ignoredDirectories: [process.env.CARGO_HOME || path.join(homedir(), '.cargo')]
           })
         : undefined
-    const cacheId = await cache.saveCache(paths, primaryKey)
+    const prepared = Date.now()
+    const cacheId = await withCompressionWrapper(
+      writeCompressionWrapper({
+        platform: process.platform,
+        processors: availableParallelism(),
+        zstd: findOnPath('zstd', process.env.PATH),
+        parent: process.env.RUNNER_TEMP || tmpdir()
+      }),
+      process.env,
+      () => saveTargetEntries(paths, primaryKey, mbxCache)
+    )
     core.info(`Saved mbx target cache ${primaryKey} (ID ${cacheId})`)
+    core.info(describeSaveTimes({started, listed, prepared, saved: Date.now()}))
     // Not when another job's entry took the key: these times are not its times.
     if (recordResult.status === 'recorded' && cacheId !== -1) {
       await saveSourceTimesEntry(targetDirectory, primaryKey, undefined, plan, carryPlan)
@@ -1249,6 +1315,32 @@ async function post(): Promise<void> {
   }
   const cacheId = await cache.saveCache([archive], primaryKey)
   core.info(`Saved mbx cache ${primaryKey} (ID ${cacheId})`)
+}
+
+/**
+ * Saves the target cache, and the incremental state it carries as an entry of
+ * its own, so that a job that compiles no workspace crate can leave it. Returns
+ * the large entry's cache ID.
+ */
+async function saveTargetEntries(paths: string[], key: string, mbxCache: string): Promise<number> {
+  if (!mbxCache) return cache.saveCache(paths, key)
+  const {saved, apart} = await saveWithoutIncremental({
+    mbxCache,
+    key,
+    parent: process.env.RUNNER_TEMP || tmpdir(),
+    save: () => cache.saveCache(paths, key),
+    warn: message => core.warning(message)
+  })
+  // Not when another job's entry took the key: this is not its state.
+  if (apart && saved !== -1) {
+    await saveIncrementalEntry({
+      mbxCache,
+      key,
+      save: (statePaths, stateKey) => cache.saveCache(statePaths, stateKey),
+      info: message => core.info(message)
+    })
+  }
+  return saved
 }
 
 /**

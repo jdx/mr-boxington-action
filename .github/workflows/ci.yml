@@ -158,8 +158,40 @@ jobs:
           save-on-pull-request: true
       - run: mbx build --locked --manifest-path .github/e2e/selective/Cargo.toml
 
-  selective-restore:
+  # A restoring job whose checkout is the one that was saved: nothing is
+  # rebuilt, so the entry holding the incremental state is not downloaded.
+  selective-unchanged:
     needs: selective-save
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # The saving job's toolchain, for the reason given there.
+    env:
+      RUSTUP_TOOLCHAIN: "1.100.1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install the toolchain both jobs build with
+        shell: bash
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+      - name: Make the checkout the one the saving job built
+        run: node .github/e2e/selective-restore.mjs edit
+      - id: mbx
+        uses: ./
+        with:
+          cache-generation: selective-ci-${{ github.run_id }}
+          working-directory: .github/e2e/selective
+      - name: Check the incremental state was left where it was
+        env:
+          SAVE_ELIGIBLE: ${{ steps.mbx.outputs.cache-save-eligible }}
+          EXPECT_SAVED: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+        run: node .github/e2e/selective-restore.mjs unchanged
+
+  selective-restore:
+    # After `selective-unchanged`, since this job deletes the run's entries.
+    needs: [selective-save, selective-unchanged]
+    # The Linux entries are this job's to delete even when that job fails.
+    if: ${{ !cancelled() && needs.selective-save.result == 'success' }}
     permissions:
       contents: read
       # Deletes the entries the saving job wrote for this run.
@@ -341,7 +373,7 @@ jobs:
 
   final:
     permissions: {}
-    needs: [action, hk, remote, remote-missing, selective-restore, selective-save, server, target, test, toolchain]
+    needs: [action, hk, remote, remote-missing, selective-restore, selective-save, selective-unchanged, server, target, test, toolchain]
     runs-on: ubuntu-latest
     timeout-minutes: 1
     # Run on success or upstream failure but skip when the workflow is cancelled
