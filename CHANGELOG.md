@@ -1,6 +1,13 @@
 # Changelog
 
 ---
+## [1.8.0](https://github.com/jdx/mr-boxington-action/compare/v1.7.5..v1.8.0) - 2026-12-04
+
+### 🚀 Features
+
+- rebuild only changed workspace crates after a cache restore, and restore faster on Linux (#124) by [@jdx](https://github.com/jdx) in [#124](https://github.com/jdx/mr-boxington-action/pull/124)
+
+---
 ## [1.7.5](https://github.com/jdx/mr-boxington-action/compare/v1.7.4..v1.7.5) - 2026-12-02
 
 ### 🐛 Bug Fixes
