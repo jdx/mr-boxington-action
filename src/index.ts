@@ -7,7 +7,7 @@ import {createHash, randomUUID} from 'node:crypto'
 import {access, chmod, copyFile, mkdir, readFile, stat} from 'node:fs/promises'
 import {spawn} from 'node:child_process'
 import {constants, existsSync, readFileSync} from 'node:fs'
-import {homedir, tmpdir} from 'node:os'
+import {availableParallelism, homedir, tmpdir} from 'node:os'
 import path from 'node:path'
 import {flushed, runStep} from './exit.js'
 import {
@@ -17,6 +17,7 @@ import {
   carriedStateCollectionEnv,
   cacheRevision,
   canReuseCachedMbx,
+  describeSaveTimes,
   callingCard,
   type CallingCardRow,
   cargoTargetDirectory,
@@ -74,6 +75,7 @@ import {
   type CarriedRestore,
   type CarryPlan
 } from './carried.js'
+import {withCompressionWrapper, writeCompressionWrapper} from './compression-threads.js'
 import {raiseDirtyPageLimits} from './dirty-limits.js'
 import {
   PLAN_ERROR,
@@ -1059,9 +1061,11 @@ async function post(): Promise<void> {
       return
     }
     const cargoHome = process.env.CARGO_HOME || path.join(homedir(), '.cargo')
+    const started = Date.now()
     const metadata = await withoutMetadataDownloads(cargoHome, () =>
       capture('cargo', ['metadata', '--format-version', '1'], cargoWorkspace)
     )
+    const listed = Date.now()
     await pruneCargoTargetCache(targetDirectory, cargoHome, metadata)
     const dehydrated = await dehydrateMbxShimBinaries(targetDirectory)
     if (dehydrated > 0) core.info(`Omitted ${dehydrated} mbx build-script shim binaries`)
@@ -1124,8 +1128,19 @@ async function post(): Promise<void> {
             ignoredDirectories: [process.env.CARGO_HOME || path.join(homedir(), '.cargo')]
           })
         : undefined
-    const cacheId = await cache.saveCache(paths, primaryKey)
+    const prepared = Date.now()
+    const cacheId = await withCompressionWrapper(
+      writeCompressionWrapper({
+        platform: process.platform,
+        processors: availableParallelism(),
+        zstd: findOnPath('zstd', process.env.PATH),
+        parent: process.env.RUNNER_TEMP || tmpdir()
+      }),
+      process.env,
+      () => cache.saveCache(paths, primaryKey)
+    )
     core.info(`Saved mbx target cache ${primaryKey} (ID ${cacheId})`)
+    core.info(describeSaveTimes({started, listed, prepared, saved: Date.now()}))
     // Not when another job's entry took the key: these times are not its times.
     if (recordResult.status === 'recorded' && cacheId !== -1) {
       await saveSourceTimesEntry(targetDirectory, primaryKey, undefined, plan, carryPlan)

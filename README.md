@@ -71,6 +71,11 @@ installed mbx after restore; tiny launchers and Cargo freshness timestamps
 remain intact. When `version` pins an exact release, the archive also carries
 one mbx executable so later warm jobs avoid a separate release download.
 
+On Linux the archive is compressed on every processor the runner has, where
+`zstdmt` alone starts one worker per physical core; the archive it writes is
+the same. The step's last line says how long it spent listing Cargo's
+packages, preparing the cache, and archiving and uploading it.
+
 The action also sets `MBX_SHARE_OUT_DIR=0` for the job, so build scripts write
 their output inside `target/` where this payload carries it. With sharing on,
 that output lives in mbx's cache directory, which the payload leaves behind,

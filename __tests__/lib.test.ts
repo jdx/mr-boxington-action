@@ -5,6 +5,7 @@ import {
   aliasedInput,
   cacheLinksValue,
   carriedStateCollectionEnv,
+  describeSaveTimes,
   cacheRevision,
   canReuseCachedMbx,
   callingCard,
@@ -674,5 +675,19 @@ describe('carriedStateCollectionEnv', () => {
       carriedStateCollectionEnv({MBX_GC_INCREMENTAL_MAX_AGE: ''}, '/tool/mbx-cache')
         .MBX_GC_INCREMENTAL_MAX_AGE
     ).toBe('')
+  })
+})
+
+describe('describeSaveTimes', () => {
+  it('says how long each part of the save took', () => {
+    expect(describeSaveTimes({started: 1000, listed: 1140, prepared: 2390, saved: 17_440})).toBe(
+      "Save step: 0.1 s listing Cargo's packages, 1.3 s preparing the cache, 15.1 s archiving and uploading it"
+    )
+  })
+
+  it('does not report a negative time when the clock steps back', () => {
+    expect(describeSaveTimes({started: 1000, listed: 900, prepared: 900, saved: 900})).toBe(
+      "Save step: 0.0 s listing Cargo's packages, 0.0 s preparing the cache, 0.0 s archiving and uploading it"
+    )
   })
 })
