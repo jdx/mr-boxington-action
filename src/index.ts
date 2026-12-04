@@ -129,14 +129,18 @@ import {
   type ObjectsCachePaths
 } from './objects-cache.js'
 import {
+  CARGO_METADATA_ARGS,
   dehydrateMbxShimBinaries,
   hasReusableCargoTarget,
   hydrateMbxShimBinaries,
   pruneCargoTargetCache,
   prepareCarriedIncrementalState,
   reduceMbxCacheToIncremental,
+  removeGitDownloadsSince,
   removeRegistryDownloadsSince,
+  snapshotGitDownloads,
   snapshotRegistryDownloads,
+  type GitDownloads,
   type RegistryDownloads
 } from './target-cache.js'
 
@@ -945,34 +949,44 @@ async function saveWarmMap(): Promise<void> {
 }
 
 /**
- * Run `cargo metadata` and then remove the crates it downloaded and unpacked.
- * It fetches every package in the lockfile for every platform, and those are
- * not the build's to carry. A failure to tidy up only costs entry size, so it
- * warns rather than hiding the metadata result or error.
+ * Run `cargo metadata` and then remove the crates and git sources it
+ * downloaded. It fetches every package in the lockfile for every platform and
+ * feature, and those are not the build's to carry. A failure to tidy up only
+ * costs entry size, so it warns rather than hiding the metadata result or
+ * error.
  */
 async function withoutMetadataDownloads(
   cargoHome: string,
   run: () => Promise<string>
 ): Promise<string> {
-  let before: RegistryDownloads | undefined
+  let before: {registry: RegistryDownloads; git: GitDownloads} | undefined
   try {
-    before = await snapshotRegistryDownloads(cargoHome)
+    before = {
+      registry: await snapshotRegistryDownloads(cargoHome),
+      git: await snapshotGitDownloads(cargoHome)
+    }
   } catch (error) {
-    core.warning(`Could not list the crates in ${cargoHome} before cargo metadata: ${String(error)}`)
+    core.warning(`Could not list the downloads in ${cargoHome} before cargo metadata: ${String(error)}`)
   }
   try {
     return await run()
   } finally {
     if (before) {
       try {
-        const removed = await removeRegistryDownloadsSince(cargoHome, before)
-        if (removed > 0) {
+        const crates = await removeRegistryDownloadsSince(cargoHome, before.registry)
+        if (crates > 0) {
           core.info(
-            `Removed ${removed} ${removed === 1 ? 'crate' : 'crates'} that cargo metadata downloaded and the build did not use`
+            `Removed ${crates} ${crates === 1 ? 'crate' : 'crates'} that cargo metadata downloaded and the build did not use`
+          )
+        }
+        const sources = await removeGitDownloadsSince(cargoHome, before.git)
+        if (sources > 0) {
+          core.info(
+            `Removed ${sources} git ${sources === 1 ? 'source' : 'sources'} that cargo metadata fetched and the build did not use`
           )
         }
       } catch (error) {
-        core.warning(`Could not remove the crates cargo metadata downloaded: ${String(error)}`)
+        core.warning(`Could not remove what cargo metadata downloaded: ${String(error)}`)
       }
     }
   }
@@ -1084,9 +1098,24 @@ async function post(): Promise<void> {
     }
     const cargoHome = process.env.CARGO_HOME || path.join(homedir(), '.cargo')
     const started = Date.now()
-    const metadata = await withoutMetadataDownloads(cargoHome, () =>
-      capture('cargo', ['metadata', '--format-version', '1'], cargoWorkspace)
-    )
+    const metadata = await withoutMetadataDownloads(cargoHome, async () => {
+      try {
+        return await capture('cargo', CARGO_METADATA_ARGS, cargoWorkspace)
+      } catch (error) {
+        // Listing every feature can need a crate the build never fetched, from
+        // a registry this job cannot reach. The default features are what the
+        // save listed before, and a save that keeps less beats no save.
+        core.warning(
+          `cargo metadata --all-features failed (${String(error)}); ` +
+            'keeping only the dependencies of the default features, so a build with other features compiles theirs again after a restore'
+        )
+        return capture(
+          'cargo',
+          CARGO_METADATA_ARGS.filter(argument => argument !== '--all-features'),
+          cargoWorkspace
+        )
+      }
+    })
     const listed = Date.now()
     await pruneCargoTargetCache(targetDirectory, cargoHome, metadata)
     const dehydrated = await dehydrateMbxShimBinaries(targetDirectory)
