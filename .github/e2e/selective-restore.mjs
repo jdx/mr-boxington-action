@@ -8,6 +8,9 @@
 //          unchanged crate reads when it is compiled: a rebuild nothing in the
 //          checkout announces, of a crate whose incremental state a selective
 //          restore left out.
+//   unchanged  a restoring job whose checkout is the saved one (it ran `edit`
+//          too): on Linux the incremental state must not have been downloaded,
+//          and the build must compile neither crate without it.
 //   clean  delete the cache entries this workflow run saved.
 //
 // Only a Linux job that will not save restores selectively. Every other job
@@ -197,6 +200,25 @@ function check() {
   expectPrinted('again checkout')
 }
 
+function unchanged() {
+  const base = packageTree('selbase')
+  if (!existsSync(profile)) {
+    if (process.env.EXPECT_SAVED === 'true') fail('the saving job of this run left no cache for this job to restore')
+    console.log('::notice::no cache was restored (nothing was saved)')
+    return
+  }
+  const state = stateFiles('selbase').length + stateFiles('seltop').length
+  console.log(`restored: layout ${base.perUnit ? 'per unit' : 'flat'}; ${state} state file(s)`)
+  const selective = process.env.SAVE_ELIGIBLE !== 'true' && base.perUnit
+  if (selective && state > 0) fail('a job that rebuilds no workspace unit restored incremental state')
+  if (!selective && state === 0) fail('a whole restore is missing the incremental state')
+  const output = build('the build of an unchanged checkout')
+  if (compiled(output, 'selbase') || compiled(output, 'seltop')) {
+    fail('the build compiled a crate although nothing changed')
+  }
+  expectPrinted('selbase saving job')
+}
+
 /**
  * Builds the workspace with mbx and returns what the build wrote to stderr.
  * Fails the job when the build fails or warns: a build that reads a tree with
@@ -258,7 +280,7 @@ function clean() {
   }
 }
 
-const commands = {edit, check, clean}
+const commands = {edit, check, unchanged, clean}
 const command = commands[process.argv[2]]
 if (!command) fail(`usage: selective-restore.mjs <${Object.keys(commands).join('|')}>`)
 command()

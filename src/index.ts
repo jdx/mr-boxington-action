@@ -78,6 +78,11 @@ import {
 import {withCompressionWrapper, writeCompressionWrapper} from './compression-threads.js'
 import {raiseDirtyPageLimits} from './dirty-limits.js'
 import {
+  restoreIncrementalEntry,
+  saveIncrementalEntry,
+  saveWithoutIncremental
+} from './incremental-entry.js'
+import {
   PLAN_ERROR,
   describeSelection,
   fileSha256,
@@ -752,6 +757,23 @@ async function main(): Promise<void> {
     } else {
       restoredKey = await restoreEntry()
     }
+    if (restoredKey && targetSettings?.cacheDirectory) {
+      await restoreIncrementalEntry({
+        mbxCache: targetSettings.cacheDirectory,
+        restoredKey,
+        targetDirectory,
+        selective,
+        env: process.env,
+        restore: (paths, key) =>
+          restoreArchiveInMemory(
+            memoryDirectory,
+            () => cache.restoreCache(paths, key),
+            archiveDeps
+          ),
+        info: message => core.info(message),
+        warn: message => core.warning(message)
+      })
+    }
     if (warm && warmDirectory) {
       const started = await warm
       core.saveState(COMPILER_PAGES_DIRECTORY_STATE, warmDirectory)
@@ -1137,7 +1159,7 @@ async function post(): Promise<void> {
         parent: process.env.RUNNER_TEMP || tmpdir()
       }),
       process.env,
-      () => cache.saveCache(paths, primaryKey)
+      () => saveTargetEntries(paths, primaryKey, mbxCache)
     )
     core.info(`Saved mbx target cache ${primaryKey} (ID ${cacheId})`)
     core.info(describeSaveTimes({started, listed, prepared, saved: Date.now()}))
@@ -1169,6 +1191,31 @@ async function post(): Promise<void> {
   }
   const cacheId = await cache.saveCache([archive], primaryKey)
   core.info(`Saved mbx cache ${primaryKey} (ID ${cacheId})`)
+}
+
+/**
+ * Saves the target cache, and the incremental state it carries as an entry of
+ * its own, so that a job that compiles no workspace crate can leave it. Returns
+ * the large entry's cache ID.
+ */
+async function saveTargetEntries(paths: string[], key: string, mbxCache: string): Promise<number> {
+  if (!mbxCache) return cache.saveCache(paths, key)
+  const {saved, apart} = await saveWithoutIncremental({
+    mbxCache,
+    parent: process.env.RUNNER_TEMP || tmpdir(),
+    save: () => cache.saveCache(paths, key),
+    warn: message => core.warning(message)
+  })
+  // Not when another job's entry took the key: this is not its state.
+  if (apart && saved !== -1) {
+    await saveIncrementalEntry({
+      mbxCache,
+      key,
+      save: (statePaths, stateKey) => cache.saveCache(statePaths, stateKey),
+      info: message => core.info(message)
+    })
+  }
+  return saved
 }
 
 /**
