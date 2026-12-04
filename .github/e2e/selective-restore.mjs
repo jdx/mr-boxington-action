@@ -8,6 +8,9 @@
 //          unchanged crate reads when it is compiled: a rebuild nothing in the
 //          checkout announces, of a crate whose incremental state a selective
 //          restore left out.
+//   unchanged  a restoring job whose checkout is the saved one (it ran `edit`
+//          too): on Linux the incremental state must not have been downloaded,
+//          and the build must compile neither crate without it.
 //   clean  delete the cache entries this workflow run saved.
 //
 // Only a Linux job that will not save restores selectively. Every other job
@@ -81,10 +84,11 @@ function built(tree) {
 
 /**
  * The files of mbx's incremental state for one crate that a restore can leave
- * out: those with content and no second name. An empty lock file costs nothing
- * to restore, and a file that is also linked into `target` (the crate's
- * metadata) is restored with the library it belongs to, so the plan names
- * neither and a selective restore brings both back.
+ * out: those with content and no second name when the tree was saved. An empty
+ * lock file costs nothing to restore, and the crate's metadata is also linked
+ * into `target`, so the plan does not name it. The state has a cache entry of
+ * its own, so here it comes back with that entry as a file with one name, and
+ * is told apart by its name instead.
  */
 function stateFiles(crate) {
   const cache = process.env.MBX_CACHE_DIR
@@ -98,7 +102,7 @@ function stateFiles(crate) {
         if (!directory.name.startsWith(`${crate}-`)) continue
         for (const file of files(path.join(hashed, bucket.name, directory.name))) {
           const stats = statSync(file)
-          if (stats.size > 0 && stats.nlink === 1) found.push(file)
+          if (stats.size > 0 && stats.nlink === 1 && path.basename(file) !== 'metadata.rmeta') found.push(file)
         }
       }
     }
@@ -197,6 +201,25 @@ function check() {
   expectPrinted('again checkout')
 }
 
+function unchanged() {
+  const base = packageTree('selbase')
+  if (!existsSync(profile)) {
+    if (process.env.EXPECT_SAVED === 'true') fail('the saving job of this run left no cache for this job to restore')
+    console.log('::notice::no cache was restored (nothing was saved)')
+    return
+  }
+  const state = stateFiles('selbase').length + stateFiles('seltop').length
+  console.log(`restored: layout ${base.perUnit ? 'per unit' : 'flat'}; ${state} state file(s)`)
+  const selective = process.env.SAVE_ELIGIBLE !== 'true' && base.perUnit
+  if (selective && state > 0) fail('a job that rebuilds no workspace unit restored incremental state')
+  if (!selective && state === 0) fail('a whole restore is missing the incremental state')
+  const output = build('the build of an unchanged checkout')
+  if (compiled(output, 'selbase') || compiled(output, 'seltop')) {
+    fail('the build compiled a crate although nothing changed')
+  }
+  expectPrinted('selbase saving job')
+}
+
 /**
  * Builds the workspace with mbx and returns what the build wrote to stderr.
  * Fails the job when the build fails or warns: a build that reads a tree with
@@ -258,7 +281,7 @@ function clean() {
   }
 }
 
-const commands = {edit, check, clean}
+const commands = {edit, check, unchanged, clean}
 const command = commands[process.argv[2]]
 if (!command) fail(`usage: selective-restore.mjs <${Object.keys(commands).join('|')}>`)
 command()
