@@ -1,6 +1,18 @@
 # Changelog
 
 ---
+## [1.8.1](https://github.com/jdx/mr-boxington-action/compare/v1.8.0..v1.8.1) - 2026-12-04
+
+### 🐛 Bug Fixes
+
+- **(target-cache)** stop recompiling optional dependencies after every restore (#127) by [@jdx](https://github.com/jdx) in [#127](https://github.com/jdx/mr-boxington-action/pull/127)
+
+### ⚡ Performance
+
+- **(restore)** skip downloading incremental state when nothing is rebuilt (#129) by [@jdx](https://github.com/jdx) in [#129](https://github.com/jdx/mr-boxington-action/pull/129)
+- **(save)** compress the target cache on every processor of a Linux runner (#126) by [@jdx](https://github.com/jdx) in [#126](https://github.com/jdx/mr-boxington-action/pull/126)
+
+---
 ## [1.8.0](https://github.com/jdx/mr-boxington-action/compare/v1.7.5..v1.8.0) - 2026-12-04
 
 ### 🚀 Features
