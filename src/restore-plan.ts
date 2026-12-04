@@ -19,7 +19,11 @@
  * as changed: the ones that did not keep a saved time. A unit that read one of
  * them is rebuilt, and so is everything that depends on it. Their outputs, and
  * the state of the crates that are not rebuilt, are named to `tar` as members
- * to skip.
+ * to skip. The state usually has a cache entry of its own, which is not
+ * downloaded at all when no unit is rebuilt. A cache saved by an earlier
+ * version, or under a key too long for a second entry, holds the state itself:
+ * it is downloaded with the cache, and only its extraction is skipped (see
+ * `incremental-entry.ts`).
  *
  * The prediction only has to be good, never right. Cargo builds a unit that
  * has no fingerprint as it builds one for the first time, and rustc compiles a

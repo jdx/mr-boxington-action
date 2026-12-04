@@ -59,6 +59,19 @@ The saved entry is larger, and a job that starts without that state is
 somewhat slower while it records it; jobs that restore it rebuild workspace
 crates incrementally.
 
+The incremental state is saved as a cache entry of its own, under the cache key
+followed by `-incremental`, because it is a large part of the payload and a job
+that compiles no workspace crate never reads it. A job that saves the cache
+restores it after the large entry, and so does a job that only restores, unless
+`selective-restore` finds that its build will rebuild no workspace unit; that
+job does not download it. GitHub evicts entries separately, and fewer jobs read
+this one. When it is missing, the workspace crates a job compiles are compiled
+from scratch and nothing else changes. Entries saved by earlier versions of the
+action hold the state inside the large entry and are restored as before, as is
+an entry whose key is too long to take the suffix within 512 characters. An
+earlier version restoring an entry saved by this one does not look for the
+second entry, so its workspace crates compile from scratch.
+
 Each of these variables is left as it is when the job already sets it. Setting
 `MBX_CACHE_DIR` or `MBX_EAGER_INCREMENTAL` yourself turns off carrying
 incremental state, and link caching then stays off in this mode.
@@ -70,6 +83,11 @@ legacy hard-linked copies, are omitted from transport and rehydrated from the
 installed mbx after restore; tiny launchers and Cargo freshness timestamps
 remain intact. When `version` pins an exact release, the archive also carries
 one mbx executable so later warm jobs avoid a separate release download.
+
+On Linux the archive is compressed on every processor the runner has, where
+`zstdmt` alone starts one worker per physical core; the archive it writes is
+the same. The step's last line says how long it spent listing Cargo's
+packages, preparing the cache, and archiving and uploading it.
 
 The action also sets `MBX_SHARE_OUT_DIR=0` for the job, so build scripts write
 their output inside `target/` where this payload carries it. With sharing on,
@@ -448,6 +466,9 @@ times, so it knows which files changed. It leaves out of the restore:
   changed file, and of every crate that depends on one of them, together with
   the fingerprint Cargo keeps for each of those crates;
 - mbx's incremental state for the workspace crates that will not be compiled.
+
+When no workspace unit will be rebuilt, the job does not download the cache
+entry that holds the incremental state at all.
 
 The log line that starts with `Selective restore:` says how many files and how
 much data were left out. Crates from registries, build scripts' executables and
