@@ -6,6 +6,7 @@ import {describe, expect, it} from 'vitest'
 import {
   DEPENDENCY_NAMES_FILE,
   dependencyNames,
+  listingInputs,
   packagesForPruning,
   readDependencyNames,
   type PackageListDependencies
@@ -14,6 +15,7 @@ import {cargoKeepSets} from '../src/target-cache.js'
 
 const REGISTRY = 'registry+https://github.com/rust-lang/crates.io-index'
 const LOCK = '# lockfile\n[[package]]\nname = "serde"\n'
+const MANIFEST = '[package]\nname = "app"\n\n[dependencies]\nserde = "1"\nmd-5 = "1"\n'
 
 interface Workspace {
   root: string
@@ -48,6 +50,7 @@ function dependency(name: string, targets: string[] = [name]): Record<string, un
 function workspace(lock: string | null = LOCK): Workspace {
   const root = mkdtempSync(path.join(tmpdir(), 'mbx-cargo-packages-'))
   if (lock !== null) writeFileSync(path.join(root, 'Cargo.lock'), lock)
+  writeFileSync(path.join(root, 'Cargo.toml'), MANIFEST)
   const state: Workspace = {
     root,
     file: path.join(root, 'tool', DEPENDENCY_NAMES_FILE),
@@ -64,7 +67,8 @@ function workspace(lock: string | null = LOCK): Workspace {
     file: state.file,
     workspaceMetadata: async () => {
       state.calls.workspace += 1
-      const packages = (state.full.packages as {source: unknown}[]).filter(pkg => pkg.source === null)
+      const members = state.full.workspace_members as unknown[]
+      const packages = (state.full.packages as {id: unknown}[]).filter(pkg => members.includes(pkg.id))
       return JSON.stringify({...state.full, packages})
     },
     fullMetadata: async () => {
@@ -90,8 +94,8 @@ describe('packages the saved cache is pruned against', () => {
     expect(ws.calls.full).toBe(1)
     expect(JSON.parse(listed)).toEqual(ws.full)
     expect(JSON.parse(readFileSync(ws.file, 'utf8'))).toEqual({
-      version: 1,
-      lockfile: sha256(LOCK),
+      version: 2,
+      inputs: await listingInputs(ws.full),
       dependencies: [
         {name: 'serde', targets: [{name: 'serde'}]},
         {name: 'md-5', targets: [{name: 'md5'}]}
@@ -110,7 +114,7 @@ describe('packages the saved cache is pruned against', () => {
     expect(second).toEqual(first)
     expect(second.dependencies).toContain('libmd5')
     expect(ws.messages).toEqual([
-      'Cargo.lock is unchanged since an earlier save recorded its 2 dependencies; ' +
+      "Cargo.lock and the workspace's manifests are unchanged since an earlier save recorded 2 dependencies; " +
         'not asking Cargo to download every package it names'
     ])
   })
@@ -132,16 +136,92 @@ describe('packages the saved cache is pruned against', () => {
   it('asks for every package again when the lockfile changes', async () => {
     const ws = workspace()
     await packagesForPruning(ws.deps)
-    const bumped = `${LOCK}[[package]]\nname = "itoa"\n`
-    writeFileSync(path.join(ws.root, 'Cargo.lock'), bumped)
+    const before = JSON.parse(readFileSync(ws.file, 'utf8')).inputs
+    writeFileSync(path.join(ws.root, 'Cargo.lock'), `${LOCK}[[package]]\nname = "itoa"\n`)
     ;(ws.full.packages as unknown[]).push(dependency('itoa'))
 
     const keep = cargoKeepSets(await packagesForPruning(ws.deps))
 
     expect(ws.calls.full).toBe(2)
     expect(keep.registry).toContain('itoa')
-    expect(JSON.parse(readFileSync(ws.file, 'utf8')).lockfile).toBe(sha256(bumped))
-    await expect(readDependencyNames(ws.file, sha256(LOCK))).resolves.toBeUndefined()
+    expect(JSON.parse(readFileSync(ws.file, 'utf8')).inputs).toBe(await listingInputs(ws.full))
+    await expect(readDependencyNames(ws.file, before)).resolves.toBeUndefined()
+  })
+
+  it('asks for every package again when a manifest changes under the same lockfile', async () => {
+    const ws = workspace()
+    // The lockfile names an optional dependency whether or not a feature turns it on.
+    writeFileSync(path.join(ws.root, 'Cargo.lock'), `${LOCK}[[package]]\nname = "itoa"\n`)
+    await packagesForPruning(ws.deps)
+    writeFileSync(path.join(ws.root, 'Cargo.toml'), `${MANIFEST}\n[features]\ndefault = ["dep:itoa"]\n`)
+    ;(ws.full.packages as unknown[]).push(dependency('itoa'))
+
+    const keep = cargoKeepSets(await packagesForPruning(ws.deps))
+
+    expect(ws.calls.full).toBe(2)
+    expect(keep.registry).toContain('itoa')
+    expect(ws.messages).toEqual([])
+  })
+
+  it('asks for every package again when a member manifest other than the root one changes', async () => {
+    const ws = workspace()
+    const manifest = path.join(ws.root, 'crates', 'tool', 'Cargo.toml')
+    mkdirSync(path.dirname(manifest), {recursive: true})
+    writeFileSync(manifest, '[package]\nname = "tool"\n')
+    const id = `path+file://${ws.root}/crates/tool#0.1.0`
+    ;(ws.full.packages as unknown[]).push({
+      name: 'tool',
+      id,
+      source: null,
+      targets: [{name: 'tool'}],
+      manifest_path: manifest
+    })
+    ;(ws.full.workspace_members as unknown[]).push(id)
+    await packagesForPruning(ws.deps)
+    await packagesForPruning(ws.deps)
+    expect(ws.calls.full).toBe(1)
+    writeFileSync(manifest, '[package]\nname = "tool"\n\n[dependencies]\nitoa = "1"\n')
+
+    await packagesForPruning(ws.deps)
+
+    expect(ws.calls.full).toBe(2)
+  })
+
+  it('asks for every package again when a member stops being one under the same lockfile', async () => {
+    const ws = workspace()
+    const manifest = path.join(ws.root, 'helper', 'Cargo.toml')
+    mkdirSync(path.dirname(manifest), {recursive: true})
+    writeFileSync(manifest, '[package]\nname = "helper"\n')
+    const id = `path+file://${ws.root}/helper#0.1.0`
+    const helper = {name: 'helper', id, source: null, targets: [{name: 'helper'}], manifest_path: manifest}
+    ;(ws.full.packages as unknown[]).push(helper)
+    ;(ws.full.workspace_members as unknown[]).push(id)
+    await packagesForPruning(ws.deps)
+    // Still a dependency by its path, and so still in the full listing, but
+    // no longer in the workspace-only one.
+    ;(ws.full.workspace_members as unknown[]).pop()
+
+    const keep = cargoKeepSets(await packagesForPruning(ws.deps))
+    await packagesForPruning(ws.deps)
+
+    expect(keep.packages).toContain('helper')
+    expect(ws.calls.full).toBe(3)
+    expect(existsSync(ws.file)).toBe(false)
+  })
+
+  it('keeps no record when a member\'s manifest cannot be read', async () => {
+    const ws = workspace()
+    ;(ws.full.packages as unknown[])[0] = {
+      ...member(ws.root, ['app']),
+      manifest_path: path.join(ws.root, 'gone', 'Cargo.toml')
+    }
+
+    await packagesForPruning(ws.deps)
+    await packagesForPruning(ws.deps)
+
+    expect(ws.calls.full).toBe(2)
+    expect(existsSync(ws.file)).toBe(false)
+    await expect(listingInputs(ws.full)).resolves.toBeUndefined()
   })
 
   it('records the lockfile as the full listing left it', async () => {
@@ -157,13 +237,13 @@ describe('packages the saved cache is pruned against', () => {
     await packagesForPruning(ws.deps)
 
     expect(ws.calls.full).toBe(1)
-    expect(JSON.parse(readFileSync(ws.file, 'utf8')).lockfile).toBe(sha256(LOCK))
+    expect(JSON.parse(readFileSync(ws.file, 'utf8')).inputs).toBe(await listingInputs(ws.full))
   })
 
   it('keeps no record without a lockfile', async () => {
     const ws = workspace(null)
     mkdirSync(path.dirname(ws.file), {recursive: true})
-    writeFileSync(ws.file, '{"version":1,"lockfile":"stale","dependencies":[]}')
+    writeFileSync(ws.file, '{"version":2,"inputs":"stale","dependencies":[]}')
 
     await packagesForPruning(ws.deps)
     await packagesForPruning(ws.deps)
@@ -195,27 +275,24 @@ describe('packages the saved cache is pruned against', () => {
   })
 
   it.each([
-    ['is not JSON', 'not json'],
-    ['has another version', JSON.stringify({version: 2, lockfile: sha256(LOCK), dependencies: []})],
-    ['has no dependency list', JSON.stringify({version: 1, lockfile: sha256(LOCK)})],
+    ['is not JSON', () => 'not json'],
+    ['has another version', (inputs: string) => JSON.stringify({version: 1, inputs, lockfile: sha256(LOCK), dependencies: []})],
+    ['has no dependency list', (inputs: string) => JSON.stringify({version: 2, inputs})],
     [
       'names a target without a name',
-      JSON.stringify({
-        version: 1,
-        lockfile: sha256(LOCK),
-        dependencies: [{name: 'serde', targets: [{}]}]
-      })
+      (inputs: string) =>
+        JSON.stringify({version: 2, inputs, dependencies: [{name: 'serde', targets: [{}]}]})
     ]
   ])('ignores a record that %s', async (_, content) => {
     const ws = workspace()
     mkdirSync(path.dirname(ws.file), {recursive: true})
-    writeFileSync(ws.file, content)
+    writeFileSync(ws.file, content((await listingInputs(ws.full)) as string))
 
     const listed = await packagesForPruning(ws.deps)
 
     expect(ws.calls.full).toBe(1)
     expect(JSON.parse(listed)).toEqual(ws.full)
-    expect(JSON.parse(readFileSync(ws.file, 'utf8')).version).toBe(1)
+    expect(JSON.parse(readFileSync(ws.file, 'utf8')).version).toBe(2)
   })
 
   it('falls back to the full listing when the workspace cannot be listed alone', async () => {

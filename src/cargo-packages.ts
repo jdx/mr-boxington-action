@@ -4,22 +4,24 @@ import path from 'node:path'
 
 /**
  * The save step prunes the target directory against the names of every
- * package in the lockfile and of their targets. `cargo metadata` gives them,
- * and to do so it downloads and unpacks every package the lockfile names,
- * including the ones only another platform builds, which the save then
- * removes again.
+ * package `cargo metadata` lists and of their targets. To list them Cargo
+ * downloads and unpacks every package it names, including the ones only
+ * another platform builds, which the save then removes again.
  *
- * A dependency's names cannot change while the lockfile names the same
- * packages: a registry package is fixed by its checksum and a git one by its
- * commit. So the names are written beside the saved cache with the
- * lockfile's hash, and a later save whose lockfile has that hash asks Cargo
- * only about the workspace's own packages, which needs no download.
+ * Which dependencies Cargo lists is decided by the lockfile and by the
+ * workspace's own manifests: the lockfile fixes each registry package by its
+ * checksum and each git one by its commit, and the manifests say which of
+ * them the workspace's packages and default features reach, and which
+ * packages are the workspace's. So the dependencies' names are written beside
+ * the saved cache with a hash of those files, and a later save that finds the
+ * same hash asks Cargo only about the workspace's own packages, which needs
+ * no download.
  */
 
 /** The file, in the tool directory the cache entry already holds. */
 export const DEPENDENCY_NAMES_FILE = 'cargo-dependency-names.json'
 
-const VERSION = 1
+const VERSION = 2
 
 interface PackageNames {
   name: string
@@ -28,8 +30,8 @@ interface PackageNames {
 
 interface DependencyNames {
   version: number
-  /** SHA-256 of the `Cargo.lock` the names were read under. */
-  lockfile: string
+  /** What the names were read under: see `listingInputs`. */
+  inputs: string
   dependencies: PackageNames[]
 }
 
@@ -63,23 +65,70 @@ function namesOf(pkg: PackageNames): PackageNames {
   return {name: pkg.name, targets: pkg.targets.map(target => ({name: target.name}))}
 }
 
-async function sha256Of(file: string): Promise<string | undefined> {
+function sha256(content: string | Buffer): string {
+  return createHash('sha256').update(content).digest('hex')
+}
+
+/**
+ * A hash of everything in the workspace that decides which dependencies the
+ * full listing names: the lockfile, the workspace's root manifest, every
+ * member's manifest, and which packages are members. Undefined when any of
+ * them cannot be read, so that nothing is recorded or reused.
+ *
+ * Both listings give what this reads, so the hash taken beside the full
+ * listing and the one taken beside the workspace-only listing agree exactly
+ * when those files do.
+ */
+export async function listingInputs(metadata: unknown): Promise<string | undefined> {
+  if (typeof metadata !== 'object' || metadata === null) return undefined
+  const {
+    packages,
+    workspace_members: members,
+    workspace_root: root
+  } = metadata as {
+    packages?: unknown
+    workspace_members?: unknown
+    workspace_root?: unknown
+  }
+  if (typeof root !== 'string' || !root || !Array.isArray(packages) || !Array.isArray(members)) {
+    return undefined
+  }
+  const memberIds = new Set<string>()
+  for (const member of members) {
+    if (typeof member !== 'string') return undefined
+    memberIds.add(member)
+  }
+  const manifests = new Map<string, string>()
+  for (const pkg of packages as {id?: unknown; manifest_path?: unknown}[]) {
+    const id = pkg?.id
+    if (typeof id !== 'string' || !memberIds.has(id)) continue
+    if (typeof pkg.manifest_path !== 'string' || !pkg.manifest_path) return undefined
+    manifests.set(id, pkg.manifest_path)
+  }
+  // A member the listing does not describe leaves its manifest unread.
+  if (manifests.size !== memberIds.size) return undefined
   try {
-    return createHash('sha256').update(await readFile(file)).digest('hex')
+    const files = [
+      path.join(root, 'Cargo.lock'),
+      path.join(root, 'Cargo.toml'),
+      ...[...manifests.values()].sort()
+    ]
+    const contents = await Promise.all(files.map(async file => sha256(await readFile(file))))
+    return sha256(
+      JSON.stringify({
+        members: [...manifests.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+        files: files.map((file, index) => [file, contents[index]])
+      })
+    )
   } catch {
     return undefined
   }
 }
 
-async function lockfileHash(workspaceRoot: unknown): Promise<string | undefined> {
-  if (typeof workspaceRoot !== 'string' || !workspaceRoot) return undefined
-  return sha256Of(path.join(workspaceRoot, 'Cargo.lock'))
-}
-
-/** The names recorded under `lockfile`, or undefined when there are none to trust. */
+/** The names recorded under `inputs`, or undefined when there are none to trust. */
 export async function readDependencyNames(
   file: string,
-  lockfile: string
+  inputs: string
 ): Promise<PackageNames[] | undefined> {
   let parsed: unknown
   try {
@@ -89,7 +138,7 @@ export async function readDependencyNames(
   }
   if (typeof parsed !== 'object' || parsed === null) return undefined
   const record = parsed as Partial<DependencyNames>
-  if (record.version !== VERSION || record.lockfile !== lockfile) return undefined
+  if (record.version !== VERSION || record.inputs !== inputs) return undefined
   if (!Array.isArray(record.dependencies) || !record.dependencies.every(isPackageNames)) {
     return undefined
   }
@@ -99,8 +148,8 @@ export async function readDependencyNames(
 /**
  * The dependencies of a full `cargo metadata` result, or undefined when their
  * names cannot be kept: a package that is neither a workspace member nor from
- * a registry or git lives in a directory, where its targets can change while
- * the lockfile stays the same.
+ * a registry or git lives in a directory, where its targets and its own
+ * dependencies can change while the files `listingInputs` reads stay the same.
  */
 export function dependencyNames(rawMetadata: string): PackageNames[] | undefined {
   const metadata = JSON.parse(rawMetadata) as {
@@ -128,14 +177,12 @@ async function recordDependencyNames(
   try {
     const dependencies = dependencyNames(rawMetadata)
     // After the full run, which writes the lockfile when it was missing or stale.
-    const lockfile = await lockfileHash(
-      (JSON.parse(rawMetadata) as {workspace_root?: unknown}).workspace_root
-    )
-    if (!dependencies || !lockfile) {
+    const inputs = dependencies ? await listingInputs(JSON.parse(rawMetadata)) : undefined
+    if (!dependencies || !inputs) {
       await rm(file, {force: true})
       return
     }
-    const record: DependencyNames = {version: VERSION, lockfile, dependencies}
+    const record: DependencyNames = {version: VERSION, inputs, dependencies}
     await mkdir(path.dirname(file), {recursive: true})
     await writeFile(file, JSON.stringify(record))
   } catch (error) {
@@ -147,23 +194,21 @@ async function recordDependencyNames(
  * What `cargo metadata` says about the packages to keep in the saved cache, as
  * the JSON it prints: `{packages: [{name, targets: [{name}]}]}`.
  *
- * When the lockfile is the one the recorded names were read under, the
- * workspace's packages come from Cargo and the dependencies from the record.
+ * When the lockfile and the workspace's manifests are the ones the recorded
+ * names were read under, the workspace's packages come from Cargo and the
+ * dependencies from the record.
  * Otherwise, and whenever anything about the record or the workspace is
  * unclear, this is the full `cargo metadata`, whose dependencies are then
  * recorded for the next save.
  */
 export async function packagesForPruning(deps: PackageListDependencies): Promise<string> {
   try {
-    const workspace = JSON.parse(await deps.workspaceMetadata()) as {
-      packages?: unknown
-      workspace_root?: unknown
-    }
-    const lockfile = await lockfileHash(workspace.workspace_root)
-    const recorded = lockfile ? await readDependencyNames(deps.file, lockfile) : undefined
+    const workspace = JSON.parse(await deps.workspaceMetadata()) as {packages?: unknown}
+    const inputs = await listingInputs(workspace)
+    const recorded = inputs ? await readDependencyNames(deps.file, inputs) : undefined
     if (recorded && Array.isArray(workspace.packages) && workspace.packages.every(isPackageNames)) {
       deps.info(
-        `Cargo.lock is unchanged since an earlier save recorded its ${recorded.length} ` +
+        `Cargo.lock and the workspace's manifests are unchanged since an earlier save recorded ${recorded.length} ` +
           `${recorded.length === 1 ? 'dependency' : 'dependencies'}; not asking Cargo to download every package it names`
       )
       return JSON.stringify({packages: [...workspace.packages.map(namesOf), ...recorded]})
