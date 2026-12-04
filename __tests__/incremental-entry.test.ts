@@ -89,6 +89,7 @@ describe('saving', () => {
     write(path.join(setup.directory, 'a', 'dep-graph.bin'))
     const result = await saveWithoutIncremental({
       mbxCache: setup.mbxCache,
+      key: 'key',
       parent: setup.root,
       save: async () => {
         expect(existsSync(setup.directory)).toBe(false)
@@ -107,6 +108,7 @@ describe('saving', () => {
     await expect(
       saveWithoutIncremental({
         mbxCache: setup.mbxCache,
+        key: 'key',
         parent: setup.root,
         save: async () => {
           throw new Error('upload failed')
@@ -121,6 +123,7 @@ describe('saving', () => {
     const setup = job()
     const result = await saveWithoutIncremental({
       mbxCache: setup.mbxCache,
+      key: 'key',
       parent: setup.root,
       save: async () => 7,
       warn: vi.fn()
@@ -134,6 +137,7 @@ describe('saving', () => {
     const warn = vi.fn()
     const result = await saveWithoutIncremental({
       mbxCache: setup.mbxCache,
+      key: 'key',
       parent: path.join(setup.root, 'no-such-directory'),
       save: async () => {
         expect(existsSync(path.join(setup.directory, 'dep-graph.bin'))).toBe(true)
@@ -143,6 +147,22 @@ describe('saving', () => {
     })
     expect(result).toEqual({saved: 7, apart: false})
     expect(warn).toHaveBeenCalledOnce()
+  })
+
+  it('keeps the state in the large entry when its key has no room for a second', async () => {
+    const setup = job()
+    write(path.join(setup.directory, 'dep-graph.bin'))
+    const result = await saveWithoutIncremental({
+      mbxCache: setup.mbxCache,
+      key: 'k'.repeat(501),
+      parent: setup.root,
+      save: async () => {
+        expect(existsSync(path.join(setup.directory, 'dep-graph.bin'))).toBe(true)
+        return 7
+      },
+      warn: vi.fn()
+    })
+    expect(result).toEqual({saved: 7, apart: false})
   })
 
   it('saves the state under the key of the large entry', async () => {
@@ -246,6 +266,13 @@ describe('restoring', () => {
     })
     await expect(restoreIncrementalEntry(deps)).resolves.toBe('restored')
     expect(paths).toEqual([`/wrapper${path.delimiter}/usr/bin`, '/usr/bin'])
+  })
+
+  it('looks for no second entry under a key too long to have one', async () => {
+    const deps = restoreDeps(job())
+    deps.restoredKey = 'k'.repeat(501)
+    await expect(restoreIncrementalEntry(deps)).resolves.toBe('carried')
+    expect(deps.restore).not.toHaveBeenCalled()
   })
 
   it('never throws', async () => {

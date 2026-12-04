@@ -1202,6 +1202,7 @@ async function saveTargetEntries(paths: string[], key: string, mbxCache: string)
   if (!mbxCache) return cache.saveCache(paths, key)
   const {saved, apart} = await saveWithoutIncremental({
     mbxCache,
+    key,
     parent: process.env.RUNNER_TEMP || tmpdir(),
     save: () => cache.saveCache(paths, key),
     warn: message => core.warning(message)

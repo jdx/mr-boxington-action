@@ -67,7 +67,8 @@ restores it after the large entry, and so does a job that only restores, unless
 job does not download it. GitHub evicts entries separately, and fewer jobs read
 this one. When it is missing, the workspace crates a job compiles are compiled
 from scratch and nothing else changes. Entries saved by earlier versions of the
-action hold the state inside the large entry and are restored as before. An
+action hold the state inside the large entry and are restored as before, as is
+an entry whose key is too long to take the suffix within 512 characters. An
 earlier version restoring an entry saved by this one does not look for the
 second entry, so its workspace crates compile from scratch.
 

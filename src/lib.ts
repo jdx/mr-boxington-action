@@ -408,7 +408,7 @@ export function generatedKey(
   return `${os}-${arch}-mbx-${generation}-${toolchain}-${sha}`
 }
 
-const MAX_CACHE_KEY_LENGTH = 512
+export const MAX_CACHE_KEY_LENGTH = 512
 
 /** Resolve the primary key while keeping generated restore prefixes shareable. */
 export function primaryCacheKey(

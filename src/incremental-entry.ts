@@ -18,6 +18,7 @@
 import {randomUUID} from 'node:crypto'
 import {rename, rm} from 'node:fs/promises'
 import path from 'node:path'
+import {MAX_CACHE_KEY_LENGTH} from './lib.js'
 import {restoredTreeMatchesPlan, type SelectiveRestore} from './restore-plan.js'
 import {directoryHasEntries} from './source-times.js'
 
@@ -31,6 +32,11 @@ export function incrementalEntryKey(key: string): string {
   return `${key}-incremental`
 }
 
+/** Whether `key` is short enough to have a state entry; if not, its large entry carries the state. */
+function hasIncrementalEntry(key: string): boolean {
+  return incrementalEntryKey(key).length <= MAX_CACHE_KEY_LENGTH
+}
+
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
@@ -39,16 +45,21 @@ function message(error: unknown): string {
  * Runs `save`, which saves the large entry, with the incremental state moved to
  * `parent`, outside the saved paths, and puts it back afterwards. `apart` says
  * whether the state was left out and is in place to be saved on its own. When
- * it cannot be moved, the large entry carries it as it used to.
+ * it cannot be moved, or `key` is too long to have a second entry, the large
+ * entry carries it as it used to.
  */
 export async function saveWithoutIncremental<T>(deps: {
   mbxCache: string
+  /** The key of the large entry. */
+  key: string
   parent: string
   save: () => Promise<T>
   warn: (message: string) => void
 }): Promise<{saved: T; apart: boolean}> {
   const directory = incrementalDirectory(deps.mbxCache)
-  if (!directoryHasEntries(directory)) return {saved: await deps.save(), apart: false}
+  if (!directoryHasEntries(directory) || !hasIncrementalEntry(deps.key)) {
+    return {saved: await deps.save(), apart: false}
+  }
   const aside = path.join(deps.parent, `mbx-incremental-aside-${randomUUID()}`)
   try {
     await rename(directory, aside)
@@ -128,7 +139,7 @@ export async function restoreIncrementalEntry(deps: {
   warn: (message: string) => void
 }): Promise<IncrementalRestore> {
   const directory = incrementalDirectory(deps.mbxCache)
-  if (directoryHasEntries(directory)) return 'carried'
+  if (directoryHasEntries(directory) || !hasIncrementalEntry(deps.restoredKey)) return 'carried'
   // A plan that was recorded for another tree says nothing about this one.
   const selective =
     deps.selective && restoredTreeMatchesPlan(deps.targetDirectory, deps.selective)
