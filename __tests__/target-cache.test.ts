@@ -27,7 +27,9 @@ import {
   pruneCargoTargetCache,
   makeTreeRemovable,
   reduceMbxCacheToIncremental,
+  removeGitDownloadsSince,
   removeRegistryDownloadsSince,
+  snapshotGitDownloads,
   snapshotRegistryDownloads
 } from '../src/target-cache.js'
 import {findOnPath} from '../src/restore-plan.js'
@@ -595,5 +597,69 @@ describe('crates cargo metadata downloads', () => {
 
     await expect(removeRegistryDownloadsSince(home, before)).resolves.toBe(1)
     expect(await readdir(path.join(home, 'registry', 'src', INDEX))).toEqual(['serde-1.0.0'])
+  })
+
+  it('removes a git database that did not exist before and keeps one that did', async () => {
+    const home = await cargoHomeWith(['git/db/old-1a2b/HEAD', 'git/checkouts/old-1a2b/abc1234/src/lib.rs'])
+    const before = await snapshotGitDownloads(home)
+    await mkdir(path.join(home, 'git', 'db', 'new-3c4d'), {recursive: true})
+    await writeFile(path.join(home, 'git', 'db', 'new-3c4d', 'HEAD'), 'ref')
+    await writeFile(path.join(home, 'git', 'db', 'old-1a2b', 'FETCH_HEAD'), 'more')
+
+    await expect(removeGitDownloadsSince(home, before)).resolves.toBe(1)
+
+    expect(await listing(path.join(home, 'git'))).toEqual([
+      'checkouts/old-1a2b/abc1234/src/lib.rs',
+      'db/old-1a2b/FETCH_HEAD',
+      'db/old-1a2b/HEAD'
+    ])
+  })
+
+  it('removes a new revision under an existing checkout and keeps the old one', async () => {
+    const home = await cargoHomeWith(['git/checkouts/dep-1a2b/abc1234/src/lib.rs'])
+    const before = await snapshotGitDownloads(home)
+    await mkdir(path.join(home, 'git', 'checkouts', 'dep-1a2b', 'def5678', 'src'), {recursive: true})
+    await writeFile(path.join(home, 'git', 'checkouts', 'dep-1a2b', 'def5678', 'src', 'lib.rs'), 'lib')
+
+    await expect(removeGitDownloadsSince(home, before)).resolves.toBe(1)
+
+    expect(await listing(path.join(home, 'git'))).toEqual(['checkouts/dep-1a2b/abc1234/src/lib.rs'])
+  })
+
+  it('removes a git checkout directory that did not exist before', async () => {
+    const home = await cargoHomeWith(['git/checkouts/dep-1a2b/abc1234/src/lib.rs'])
+    const before = await snapshotGitDownloads(home)
+    await mkdir(path.join(home, 'git', 'checkouts', 'other-3c4d', 'def5678'), {recursive: true})
+    await writeFile(path.join(home, 'git', 'checkouts', 'other-3c4d', 'def5678', 'a.rs'), 'a')
+
+    await expect(removeGitDownloadsSince(home, before)).resolves.toBe(1)
+
+    expect(await readdir(path.join(home, 'git', 'checkouts'))).toEqual(['dep-1a2b'])
+  })
+
+  it('handles a Cargo home with no git directory', async () => {
+    const home = await cargoHomeWith([`registry/cache/${INDEX}/serde-1.0.0.crate`])
+    const before = await snapshotGitDownloads(home)
+    expect(before.db.size).toBe(0)
+    expect(before.checkouts.size).toBe(0)
+    await expect(removeGitDownloadsSince(home, before)).resolves.toBe(0)
+
+    await mkdir(path.join(home, 'git', 'db', 'new-3c4d'), {recursive: true})
+    await expect(removeGitDownloadsSince(home, before)).resolves.toBe(1)
+    expect(await readdir(path.join(home, 'git', 'db'))).toEqual([])
+  })
+
+  it.skipIf(process.platform === 'win32')('removes read-only git checkouts', async () => {
+    const home = await cargoHomeWith(['git/checkouts/dep-1a2b/abc1234/src/lib.rs'])
+    const before = await snapshotGitDownloads(home)
+    const added = path.join(home, 'git', 'checkouts', 'dep-1a2b', 'def5678')
+    await mkdir(path.join(added, 'src'), {recursive: true})
+    await writeFile(path.join(added, 'src', 'lib.rs'), 'lib')
+    await chmod(path.join(added, 'src', 'lib.rs'), 0o444)
+    await chmod(path.join(added, 'src'), 0o555)
+    await chmod(added, 0o555)
+
+    await expect(removeGitDownloadsSince(home, before)).resolves.toBe(1)
+    expect(await readdir(path.join(home, 'git', 'checkouts', 'dep-1a2b'))).toEqual(['abc1234'])
   })
 })

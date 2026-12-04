@@ -514,6 +514,69 @@ export async function removeRegistryDownloadsSince(
   return removed.size
 }
 
+/**
+ * The names under `git/db` and the revision names under each
+ * `git/checkouts/<name>` of a Cargo home. A missing directory at any level
+ * records nothing.
+ */
+export interface GitDownloads {
+  db: Set<string>
+  checkouts: Map<string, Set<string>>
+}
+
+async function gitCheckoutNames(checkouts: string): Promise<string[]> {
+  const names: string[] = []
+  for (const name of (await namesIn(checkouts)) ?? []) {
+    if (await directoryExists(path.join(checkouts, name))) names.push(name)
+  }
+  return names
+}
+
+export async function snapshotGitDownloads(cargoHome: string): Promise<GitDownloads> {
+  const checkouts = path.join(cargoHome, 'git', 'checkouts')
+  const snapshot: GitDownloads = {
+    db: new Set((await namesIn(path.join(cargoHome, 'git', 'db'))) ?? []),
+    checkouts: new Map()
+  }
+  for (const name of await gitCheckoutNames(checkouts)) {
+    snapshot.checkouts.set(name, new Set((await namesIn(path.join(checkouts, name))) ?? []))
+  }
+  return snapshot
+}
+
+/**
+ * Remove every `git/db/<name>` and every `git/checkouts/<name>/<rev>` that
+ * `before` did not record, including whole `git/checkouts/<name>` directories
+ * that did not exist then. A `git/db/<name>` that existed is left alone even if
+ * more was fetched into it. Returns how many git sources were removed,
+ * counting a database and its checkouts as one.
+ */
+export async function removeGitDownloadsSince(cargoHome: string, before: GitDownloads): Promise<number> {
+  const removed = new Set<string>()
+  const db = path.join(cargoHome, 'git', 'db')
+  for (const name of (await namesIn(db)) ?? []) {
+    if (before.db.has(name)) continue
+    removed.add(name)
+    await removeDownloaded(path.join(db, name))
+  }
+  const checkouts = path.join(cargoHome, 'git', 'checkouts')
+  for (const name of await gitCheckoutNames(checkouts)) {
+    const directory = path.join(checkouts, name)
+    const known = before.checkouts.get(name)
+    if (!known) {
+      removed.add(name)
+      await removeDownloaded(directory)
+      continue
+    }
+    for (const revision of (await namesIn(directory)) ?? []) {
+      if (known.has(revision)) continue
+      removed.add(name)
+      await removeDownloaded(path.join(directory, revision))
+    }
+  }
+  return removed.size
+}
+
 export async function pruneCargoTargetCache(
   targetDirectory: string,
   cargoHome: string,
