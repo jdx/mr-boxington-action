@@ -122,6 +122,7 @@ import {
   type ObjectsCachePaths
 } from './objects-cache.js'
 import {
+  CARGO_METADATA_ARGS,
   dehydrateMbxShimBinaries,
   hasReusableCargoTarget,
   hydrateMbxShimBinaries,
@@ -1059,9 +1060,24 @@ async function post(): Promise<void> {
       return
     }
     const cargoHome = process.env.CARGO_HOME || path.join(homedir(), '.cargo')
-    const metadata = await withoutMetadataDownloads(cargoHome, () =>
-      capture('cargo', ['metadata', '--format-version', '1'], cargoWorkspace)
-    )
+    const metadata = await withoutMetadataDownloads(cargoHome, async () => {
+      try {
+        return await capture('cargo', CARGO_METADATA_ARGS, cargoWorkspace)
+      } catch (error) {
+        // Listing every feature can need a crate the build never fetched, from
+        // a registry this job cannot reach. The default features are what the
+        // save listed before, and a save that keeps less beats no save.
+        core.warning(
+          `cargo metadata --all-features failed (${String(error)}); ` +
+            'keeping only the dependencies of the default features, so a build with other features compiles theirs again after a restore'
+        )
+        return capture(
+          'cargo',
+          CARGO_METADATA_ARGS.filter(argument => argument !== '--all-features'),
+          cargoWorkspace
+        )
+      }
+    })
     await pruneCargoTargetCache(targetDirectory, cargoHome, metadata)
     const dehydrated = await dehydrateMbxShimBinaries(targetDirectory)
     if (dehydrated > 0) core.info(`Omitted ${dehydrated} mbx build-script shim binaries`)

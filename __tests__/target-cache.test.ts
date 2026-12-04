@@ -1,3 +1,4 @@
+import {execFileSync, spawnSync} from 'node:child_process'
 import {
   chmod,
   link,
@@ -15,6 +16,7 @@ import {tmpdir} from 'node:os'
 import path from 'node:path'
 import {describe, expect, it} from 'vitest'
 import {
+  CARGO_METADATA_ARGS,
   cargoKeepSets,
   dehydrateMbxShimBinaries,
   hasReusableCargoTarget,
@@ -28,6 +30,9 @@ import {
   removeRegistryDownloadsSince,
   snapshotRegistryDownloads
 } from '../src/target-cache.js'
+import {findOnPath} from '../src/restore-plan.js'
+
+const cargoPath = findOnPath(process.platform === 'win32' ? 'cargo.exe' : 'cargo', process.env.PATH)
 
 const metadata = JSON.stringify({
   packages: [
@@ -108,6 +113,44 @@ describe('target cache pruning', () => {
     ).rejects.toThrow()
     await expect(readFile(path.join(sparse, 'config.json'), 'utf8')).resolves.toBe('config')
     await expect(hasReusableCargoTarget(target)).resolves.toBe(true)
+  })
+
+  // An optional dependency that only a non-default feature enables is missing
+  // from `cargo metadata` without `--all-features`; pruning against that list
+  // made a job building with the feature compile it again after every restore.
+  it.skipIf(!cargoPath)('keeps dependencies that only a non-default feature enables', async () => {
+    const cargo = cargoPath!
+    const root = await mkdtemp(path.join(tmpdir(), 'mbx-optional-dependency-'))
+    const files: Record<string, string> = {
+      'app/Cargo.toml':
+        '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2021"\n\n' +
+        '[dependencies]\nextra = {path = "../extra", optional = true}\n\n' +
+        '[features]\nmore = ["dep:extra"]\n',
+      'app/src/lib.rs': '',
+      'extra/Cargo.toml': '[package]\nname = "extra"\nversion = "0.1.0"\nedition = "2021"\n',
+      'extra/src/lib.rs': ''
+    }
+    for (const [relative, contents] of Object.entries(files)) {
+      const file = path.join(root, relative)
+      await mkdir(path.dirname(file), {recursive: true})
+      await writeFile(file, contents)
+    }
+    const workspace = path.join(root, 'app')
+    const cargoHome = path.join(root, 'cargo-home')
+    const env: NodeJS.ProcessEnv = {...process.env, CARGO_HOME: cargoHome, CARGO_NET_OFFLINE: 'true'}
+    delete env.CARGO_TARGET_DIR
+    delete env.CARGO_BUILD_TARGET_DIR
+    const build = () =>
+      spawnSync(cargo, ['build', '--features', 'more'], {cwd: workspace, env, encoding: 'utf8'})
+
+    expect(build().status).toBe(0)
+    const metadataOutput = execFileSync(cargo, CARGO_METADATA_ARGS, {cwd: workspace, env, encoding: 'utf8'})
+    expect(cargoKeepSets(metadataOutput).registry).toContain('extra')
+    await pruneCargoTargetCache(path.join(workspace, 'target'), cargoHome, metadataOutput)
+
+    const rebuilt = build()
+    expect(rebuilt.status).toBe(0)
+    expect(rebuilt.stderr).not.toMatch(/Compiling (extra|app) /)
   })
 
   it('distinguishes an empty target from reusable Cargo state', async () => {

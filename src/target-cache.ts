@@ -27,6 +27,15 @@ interface KeepSets {
   registry: Set<string>
 }
 
+/**
+ * The `cargo metadata` arguments whose `packages` the keep sets are built
+ * from. Without `--all-features` Cargo leaves out optional dependencies that
+ * only a non-default feature enables, and a job that builds with such a
+ * feature would lose their saved state and compile them again after every
+ * restore, along with every crate that depends on them.
+ */
+export const CARGO_METADATA_ARGS = ['metadata', '--format-version', '1', '--all-features']
+
 function crateName(name: string): string {
   return name.replaceAll('-', '_')
 }
