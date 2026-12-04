@@ -345,9 +345,19 @@ export async function makeTreeRemovable(directory: string, platform: NodeJS.Plat
 }
 
 /**
+ * What `mbx gc` needs beside the incremental state to collect a target
+ * directory mbx does not manage: the record a wrapped build leaves of where
+ * that directory is, and the lease beside it.
+ */
+export const MBX_TARGET_RECORDS = 'targets'
+
+/**
  * Reduce mbx's cache directory to the learned incremental state the `target`
  * payload carries, removing its object store, generated sources, and
  * records. Returns how many top-level entries were removed.
+ *
+ * `keep` names further top-level directories to leave, for the pass that runs
+ * before `mbx gc`.
  *
  * mbx's store holds read-only directories and files, so they are made
  * removable first. Nothing is touched unless the cache directory is a real
@@ -357,7 +367,8 @@ export async function makeTreeRemovable(directory: string, platform: NodeJS.Plat
 export async function reduceMbxCacheToIncremental(
   cacheDirectory: string,
   toolDirectory: string,
-  platform: NodeJS.Platform = process.platform
+  platform: NodeJS.Platform = process.platform,
+  keep: readonly string[] = []
 ): Promise<number> {
   if (!isStrictlyInside(toolDirectory, cacheDirectory)) {
     throw new Error(
@@ -381,7 +392,7 @@ export async function reduceMbxCacheToIncremental(
   }
   let removed = 0
   for (const entry of await readdir(cacheDirectory, {withFileTypes: true})) {
-    if (entry.name === 'incremental' && entry.isDirectory()) continue
+    if (entry.isDirectory() && (entry.name === 'incremental' || keep.includes(entry.name))) continue
     const child = path.join(cacheDirectory, entry.name)
     if (entry.isDirectory()) {
       await makeTreeRemovable(child, platform)
@@ -396,8 +407,12 @@ export async function reduceMbxCacheToIncremental(
 }
 
 export interface CarriedStatePreparation {
-  /** Reduce the cache directory to its incremental state. */
-  reduce: () => Promise<number>
+  /**
+   * Reduce the cache directory to its incremental state. Before the
+   * collection it also leaves what the collection reads to find the target
+   * directory.
+   */
+  reduce: (pass: 'before-collection' | 'after-collection') => Promise<number>
   /** Run `mbx gc` against the cache directory and return its exit code. */
   collect: () => Promise<number>
   warn: (message: string) => void
@@ -405,20 +420,22 @@ export interface CarriedStatePreparation {
 
 /**
  * Prepare the carried mbx cache directory for saving: reduce it, let mbx
- * collect incremental state no recent build used, and reduce it again.
+ * collect incremental state no recent build used and the build units of the
+ * target directory nothing will use again, and reduce it again.
  *
  * Reducing first keeps `mbx gc` from walking an object store that is about to
- * be deleted. The second reduction removes the records the collection writes,
- * and anything a background collector the job started wrote meanwhile: `mbx gc`
- * waits for that collector's lock before it runs. A failed or missing `mbx gc`
- * is only a warning, since uncollected state is still valid state.
+ * be deleted. The second reduction removes the records the collection reads
+ * and writes, and anything a background collector the job started wrote
+ * meanwhile: `mbx gc` waits for that collector's lock before it runs. A failed
+ * or missing `mbx gc` is only a warning, since uncollected state is still
+ * valid state.
  */
 export async function prepareCarriedIncrementalState({
   reduce,
   collect,
   warn
 }: CarriedStatePreparation): Promise<void> {
-  await reduce()
+  await reduce('before-collection')
   try {
     const exitCode = await collect()
     if (exitCode !== 0) {
@@ -428,7 +445,7 @@ export async function prepareCarriedIncrementalState({
     const message = error instanceof Error ? error.message : String(error)
     warn(`mbx gc did not run (${message}); saving the incremental state uncollected`)
   }
-  await reduce()
+  await reduce('after-collection')
 }
 
 const REGISTRY_DOWNLOAD_DIRECTORIES = ['cache', 'src'] as const

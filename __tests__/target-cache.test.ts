@@ -287,6 +287,24 @@ describe('carried mbx cache directory', () => {
     ).resolves.toBe('mbx')
   })
 
+  it('also keeps the directories it is told to keep', async () => {
+    const {tool, cache} = await populatedCache()
+    await mkdir(path.join(cache, 'targets', 'plain', 'v1'), {recursive: true})
+    await writeFile(path.join(cache, 'targets', 'plain', 'v1', 'digest.json'), 'record')
+    // A file of that name is not what was asked for.
+    const kept = ['targets', 'records.json']
+
+    await expect(reduceMbxCacheToIncremental(cache, tool, process.platform, kept)).resolves.toBe(3)
+
+    expect((await readdir(cache)).sort()).toEqual(['incremental', 'targets'])
+    await expect(
+      readFile(path.join(cache, 'targets', 'plain', 'v1', 'digest.json'), 'utf8')
+    ).resolves.toBe('record')
+
+    await expect(reduceMbxCacheToIncremental(cache, tool)).resolves.toBe(1)
+    expect(await readdir(cache)).toEqual(['incremental'])
+  })
+
   it('gives read-only files their write bit back on Windows only', async () => {
     if (process.platform === 'win32') return
     for (const [platform, expected] of [
@@ -369,6 +387,22 @@ describe('preparing carried incremental state', () => {
     const {calls, preparation} = recorder(async () => 0)
     await prepareCarriedIncrementalState(preparation)
     expect(calls).toEqual(['reduce', 'gc', 'reduce'])
+  })
+
+  it('tells the reduction which side of the collection it is on', async () => {
+    const passes: string[] = []
+    await prepareCarriedIncrementalState({
+      reduce: async pass => {
+        passes.push(pass)
+        return 0
+      },
+      collect: async () => {
+        passes.push('gc')
+        return 0
+      },
+      warn: () => {}
+    })
+    expect(passes).toEqual(['before-collection', 'gc', 'after-collection'])
   })
 
   it('warns and still reduces when mbx gc fails', async () => {
