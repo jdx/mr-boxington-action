@@ -41,6 +41,21 @@ describe('dependency key', () => {
     ])
   })
 
+  it('covers a member manifest inside a submodule', () => {
+    const sub = mkdtempSync(path.join(tmpdir(), 'mbx-dependency-key-sub-'))
+    write(sub, 'Cargo.toml', '[package]\nname = "vendored"\n')
+    const identity = ['-c', 'user.name=test', '-c', 'user.email=test@example.com']
+    runGit(['-C', sub, 'init', '-q'])
+    runGit(['-C', sub, 'add', '.'])
+    runGit(['-C', sub, ...identity, 'commit', '-q', '-m', 'init'])
+    const root = workspace()
+    runGit(['-C', root, '-c', 'protocol.file.allow=always', 'submodule', '-q', 'add', sub, 'vendor/sub'])
+    expect(key(root).files).toContain('vendor/sub/Cargo.toml')
+    const before = key(root).segment
+    write(root, 'vendor/sub/Cargo.toml', '[package]\nname = "vendored"\nversion = "2.0.0"\n')
+    expect(key(root).segment).not.toBe(before)
+  })
+
   it('stays the same when only sources change', () => {
     const root = workspace()
     const before = key(root).segment
@@ -94,6 +109,10 @@ describe('dependency key', () => {
     ['CFLAGS_thumbv7em-none-eabihf.custom', true],
     ['TARGET_CFLAGS', true],
     ['HOST_CC', true],
+    ['ARFLAGS', true],
+    ['RANLIB_x86_64-pc-windows-gnu', true],
+    ['TARGET_RC', true],
+    ['RCFLAGS', true],
     ['HOST_CC_TOKEN', false],
     ['CARGO_TERM_COLOR', false],
     ['CARGO_REGISTRIES_CRATES_IO_TOKEN', false],

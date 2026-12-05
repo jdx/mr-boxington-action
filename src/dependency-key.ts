@@ -25,8 +25,9 @@ export const DEPENDENCY_ROOT_FILES = [
 
 /**
  * Environment variables that change what Cargo, rustc or a C compiler
- * produces. The C compiler variables come in the forms the `cc` crate reads:
- * `CC`, `CC_<target>` and `CC-<target>` (a target triple can hold hyphens and
+ * produces. The C toolchain variables (compilers, archiver, `ranlib`, the
+ * Windows resource compiler and their flags) come in the forms the `cc` crate
+ * reads: `CC`, `CC_<target>` and `CC-<target>` (a target triple can hold hyphens and
  * periods), and `HOST_CC` or `TARGET_CC`. Names the action itself exports
  * (`MBX_*`), cosmetic settings and credentials, which can rotate without
  * changing a build, are left out.
@@ -35,7 +36,7 @@ export function dependencyEnvironmentName(name: string): boolean {
   if (name.startsWith('CARGO_TERM_') || /(_TOKEN|_SECRET|_PASSWORD)$/.test(name)) return false
   return (
     /^(RUST\w*|CARGO_\w+)$/.test(name) ||
-    /^((HOST|TARGET)_)?(CC|CXX|AR|CFLAGS|CXXFLAGS|CPPFLAGS|LDFLAGS)([_-][\w.-]+)?$/.test(name)
+    /^((HOST|TARGET)_)?(CC|CXX|AR|ARFLAGS|RANLIB|RANLIBFLAGS|RC|RCFLAGS|CFLAGS|CXXFLAGS|CPPFLAGS|LDFLAGS)([_-][\w.-]+)?$/.test(name)
   )
 }
 
@@ -73,6 +74,8 @@ export function dependencyKey(options: DependencyKeyOptions): DependencyKey {
       options.cargoWorkspace,
       'ls-files',
       '-z',
+      // A workspace member can live in a submodule.
+      '--recurse-submodules',
       '--',
       ':(glob)**/Cargo.toml'
     ])
