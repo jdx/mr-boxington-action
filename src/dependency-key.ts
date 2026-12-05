@@ -1,12 +1,13 @@
 /**
- * The cache key segment `save-when: dependencies-change` puts where the
- * commit goes: a digest of what decides which dependency builds a job needs.
+ * The cache key segment the `target` payload puts where the commit goes: a
+ * digest of what decides which dependency builds a job needs.
  *
  * Pushes whose digest matches an entry that already exists restore it as an
- * exact hit, and an exact hit saves nothing. So a default branch saves a new
- * entry only when Cargo's lock file, a manifest, Cargo's or mbx's workspace
- * configuration, the toolchain file or the build's environment changes. The
- * toolchain itself is already part of the key.
+ * exact hit, and an exact hit does not save the `target` tree again. So a
+ * default branch saves a new one only when Cargo's lock file, a manifest,
+ * Cargo's or mbx's workspace configuration, the toolchain file or the build's
+ * environment changes. The toolchain itself is already part of the key. The
+ * incremental state is keyed on the commit (see `incremental-entry.ts`).
  */
 import {createHash} from 'node:crypto'
 import {existsSync, readFileSync} from 'node:fs'
