@@ -60,17 +60,20 @@ somewhat slower while it records it; jobs that restore it rebuild workspace
 crates incrementally.
 
 The incremental state is saved as a cache entry of its own, under the cache key
-followed by `-incremental`, because it is a large part of the payload and a job
-that compiles no workspace crate never reads it. A job that saves the cache
-restores it after the large entry, and so does a job that only restores, unless
-`selective-restore` finds that its build will rebuild no workspace unit; that
-job does not download it. GitHub evicts entries separately, and fewer jobs read
-this one. When it is missing, the workspace crates a job compiles are compiled
-from scratch and nothing else changes. Entries saved by earlier versions of the
-action hold the state inside the large entry and are restored as before, as is
-an entry whose key is too long to take the suffix within 512 characters. An
-earlier version restoring an entry saved by this one does not look for the
-second entry, so its workspace crates compile from scratch.
+followed by `-incremental-` and the commit, because it is a large part of the
+payload, a job that compiles no workspace crate never reads it, and it has to
+stay fresh while the large entry does not (see
+[how often the cache is saved](#how-often-the-cache-is-saved)). A job that saves
+the cache restores the newest such entry after the large entry, and so does a
+job that only restores, unless `selective-restore` finds that its build will
+rebuild no workspace unit; that job does not download it. GitHub evicts entries
+separately, and fewer jobs read this one. When it is missing, the workspace
+crates a job compiles are compiled from scratch and nothing else changes.
+Entries saved by earlier versions of the action hold the state inside the large
+entry, or under the cache key followed by `-incremental`, and are restored as
+before, as is an entry whose key is too long to take the suffix within 512
+characters. An earlier version restoring an entry saved by this one does not
+find the state's entry, so its workspace crates compile from scratch.
 
 Each of these variables is left as it is when the job already sets it. Setting
 `MBX_CACHE_DIR` or `MBX_EAGER_INCREMENTAL` yourself turns off carrying
@@ -242,9 +245,9 @@ against its own `cargo metadata`:
 ```
 
 `cache-key` and newline-separated `restore-keys` are available when the default
-`${platform}-${architecture}-mbx-${generation}-${toolchain}-${commit}` layout
-(`${commit}` is the dependency digest with `save-when: dependencies-change`)
-is not enough. Use `cache-key-suffix` to give parallel jobs distinct primary
+`${platform}-${architecture}-mbx-${generation}-${toolchain}-${revision}` layout
+is not enough. `${revision}` is the [dependency digest](#how-often-the-cache-is-saved)
+in the `target` payload and the commit in the `objects` payload. Use `cache-key-suffix` to give parallel jobs distinct primary
 keys while keeping the generated restore prefixes shared:
 
 ```yaml
@@ -260,39 +263,43 @@ final generated key must be at most 512 characters. `cache-key-suffix` cannot be
 combined with `cache-key`; use `cache-key` alone when supplying the complete
 primary key yourself.
 
-### Saving only when dependencies change
+### How often the cache is saved
 
-By default every push to the default branch saves a new entry, because the
-generated key ends in the commit. A repository that builds on several
-operating systems can fill its 10 GB of cache storage this way, and GitHub then
-evicts its other caches. With `save-when: dependencies-change` the key ends in
-a digest of what decides the dependency builds instead:
-
-```yaml
-- uses: jdx/mr-boxington-action@v1
-  with:
-    save-when: dependencies-change
-```
+GitHub keeps 10 GB of cache entries per repository and evicts the least
+recently used ones beyond that. The `target` payload is several gigabytes per
+operating system, so saving all of it on every push to the default branch
+would fill that with a few pushes, and evict the repository's other caches. So
+the large entry, which holds the `target` tree and Cargo's registry, is keyed on
+a digest of what decides the dependency builds instead of the commit, and the
+default branch saves it again only when the digest changes, as
+Swatinem/rust-cache does. A run whose digest already has an entry restores it as
+an exact hit and does not save it again.
 
 The digest covers `Cargo.lock`, every `Cargo.toml` git tracks in the workspace
 and its submodules, `.cargo/config` or `.cargo/config.toml`, `rust-toolchain`
 or `rust-toolchain.toml` and `.mbx.toml` at the workspace root, and the job's
 `RUST*`, `CARGO_*` and C toolchain variables (`CC`, `CFLAGS`, `AR`, `RANLIB`,
 `RC` and the like, including their `CC_<target>`, `HOST_` and `TARGET_` forms)
-as they are when the action runs. The toolchain is already part of the key. When git cannot list the
-workspace's `Cargo.toml` files, the action warns and keys that run on the
-commit instead. A run
-whose digest already has an entry restores it as an exact hit and saves
-nothing, so the default branch saves a new entry only when one of those
-changes, as Swatinem/rust-cache does.
+as they are when the action runs. The toolchain is already part of the key.
+When git cannot list the workspace's `Cargo.toml` files, the action warns and
+keys that run on the commit instead. The log line that starts with `Keying the
+cache on dependencies` names the files that went in.
 
 The saved `target` tree then holds the workspace crates as they were when the
-dependencies last changed. Jobs still restore it, and Cargo rebuilds the
-workspace crates that changed since, which grows over time until the next
-dependency change saves a fresh entry. Change `cache-generation` to save a
-fresh one sooner. Saving pull requests and dispatches use the same digest, so
-they also save only when their digest has no entry. The input has no effect
-with `cache-key`.
+dependencies last changed, and Cargo rebuilds those that changed since. The
+incremental state is what makes that rebuild short, and it is saved on every
+push to the default branch, keyed on the commit, whether the large entry was an
+exact hit or not; each job restores the newest. mbx names a crate's state after
+its compiler invocation, which the dependencies decide and the `target` tree
+does not, so a job compiles a crate from the state of the previous push even
+though the tree it restored is older. A push that compiled no workspace crate,
+and whose collection dropped none of the state, saves nothing at all. Change
+`cache-generation` to save a fresh `target` tree sooner.
+
+Saving pull requests and dispatches use the same digest for the large entry, so
+they save it only when their digest has no entry, and save their incremental
+state under their own run. The `objects` payload and an explicit `cache-key`
+are keyed as before.
 
 ### Saving beyond the default branch
 
@@ -305,7 +312,7 @@ By default each pull request restores the default branch's baseline and throws a
     save-on-protected-branch: true
 ```
 
-- `save-on-pull-request` saves successful `pull_request` runs whose head branch is in the same repository. GitHub scopes a pull request's cache entries to its merge ref (`refs/pull/<number>/merge`), so they are restored only by later runs of that pull request, never by the default branch, sibling pull requests, or other branches. Each saving run writes a new key. It restores the pull request's own latest entry when there is one, preferring one saved on the same base commit, and otherwise the base branch's latest entry, so `cache-hit` is `false` on these runs. Fork pull requests, `pull_request_target` runs, and the `closed` run of a merged pull request (which GitHub reports on the branch it merged into) never save.
+- `save-on-pull-request` saves successful `pull_request` runs whose head branch is in the same repository. GitHub scopes a pull request's cache entries to its merge ref (`refs/pull/<number>/merge`), so they are restored only by later runs of that pull request, never by the default branch, sibling pull requests, or other branches. Each saving run writes a new key. It restores the pull request's own latest entry when there is one, preferring one saved on the same base commit, and otherwise the base branch's latest entry, so `cache-hit` is `false` on these runs. That describes the `objects` payload; in the `target` payload the large entry follows the [dependency digest](#how-often-the-cache-is-saved), so a revision whose digest already has an entry restores it as an exact hit and saves only its incremental state, under its own run. Fork pull requests, `pull_request_target` runs, and the `closed` run of a merged pull request (which GitHub reports on the branch it merged into) never save.
 - `save-on-protected-branch` saves successful pushes to any non-default branch that has branch protection or rulesets (`GITHUB_REF_PROTECTED`), the same rule mbx applies when it decides whether a run may write to a cache server. Later pushes to that branch and pull requests that target it restore those entries.
 - `save-on-workflow-dispatch` saves successful `workflow_dispatch` runs; see [Inputs](#inputs).
 
@@ -419,7 +426,6 @@ aliases for `remote-url` and `remote-mode`.
 | `github-cache-mode`         | `target`              | GitHub payload: warm Cargo `target` tree or portable mbx `objects`             |
 | `isolate-objects-cache`     | `false`               | Put GitHub `objects` mode in a private `RUNNER_TEMP` store and save its bundle |
 | `clean-target-before-export` | `false`               | Remove the completed workspace target before exporting an isolated objects cache |
-| `save-when`                 | `every-run`           | `dependencies-change` keys entries on a dependency digest, so they save less often |
 | `save-on-workflow-dispatch` | `false`               | Save after a successful trusted `workflow_dispatch` run                        |
 | `save-on-pull-request`      | `false`               | Save after a successful same-repository pull request, scoped to it             |
 | `save-on-protected-branch`  | `false`               | Save after a successful push to a protected non-default branch                 |
@@ -617,7 +623,7 @@ every job.
 ## Outputs
 
 - `mbx-version` — installed version.
-- `cache-hit` — `true` for an exact GitHub cache-key match.
+- `cache-hit` — `true` for an exact GitHub cache-key match. In the `target` payload the key follows the dependency digest, so `true` says the dependencies match, not the commit.
 - `cache-primary-key` — key used by the GitHub backend.
 - `cache-save-eligible` — `true` when the GitHub backend may attempt a save after a successful job.
 - `cache-save-reason` — why the GitHub backend may or may not save.

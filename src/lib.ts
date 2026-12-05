@@ -3,7 +3,6 @@ import path from 'node:path'
 
 export type Backend = 'local' | 'github' | 'remote'
 export type GithubCacheMode = 'objects' | 'target'
-export type SaveWhen = 'every-run' | 'dependencies-change'
 export type BundleForm = 'tar' | 'directory'
 
 export function validateCleanTargetBeforeExport(
@@ -242,15 +241,6 @@ export function parseGithubCacheMode(value: string): GithubCacheMode {
   if (value === 'objects' || value === 'target') return value
   throw new Error(
     `github-cache-mode must be "objects" or "target", got ${JSON.stringify(value)}`
-  )
-}
-
-export function parseSaveWhen(value: string): SaveWhen {
-  const trimmed = value.trim()
-  if (trimmed === '' || trimmed === 'every-run') return 'every-run'
-  if (trimmed === 'dependencies-change') return trimmed
-  throw new Error(
-    `save-when must be "every-run" or "dependencies-change", got ${JSON.stringify(value)}`
   )
 }
 
@@ -594,9 +584,9 @@ export function toolchainSegment(rustcIdentity: string | null): string {
  * would otherwise keep only the first entry and drop what later runs learned
  * after restoring it.
  *
- * With `save-when: dependencies-change` the key ends in the dependency digest
- * instead, for every run: a run whose digest has an entry restores it as an
- * exact hit and saves nothing, which is the point.
+ * The `target` payload's key ends in the dependency digest instead, for every
+ * run: a run whose digest has an entry restores it as an exact hit and saves
+ * only its incremental state, keyed on this revision without the digest.
  */
 export function cacheRevision(
   eventName: string,

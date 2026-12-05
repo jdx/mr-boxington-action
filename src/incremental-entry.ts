@@ -4,18 +4,29 @@
  * It is a large part of what the `target` payload carries, and a job that
  * compiles no workspace crate never opens it. Saved inside the large entry it
  * is downloaded by every job, whether or not it is then extracted. Saved on its
- * own, under the large entry's key followed by `-incremental`, a job that only
- * restores can leave it where it is.
+ * own, a job that only restores can leave it where it is.
+ *
+ * The large entry is keyed on the dependencies (see `dependency-key.ts`), so
+ * the default branch saves it again only when they change, and the target tree
+ * it holds grows older in between. The state cannot wait that long: it is what
+ * lets rustc compile a crate that changed since then without starting over. So
+ * the state's entry is keyed on the commit, as `<large key>-incremental-<commit>`,
+ * and saved by every run that saves, whether the large entry was an exact hit
+ * or not; a run restores the newest one under its large entry's key. mbx names
+ * a crate's state by its rustc invocation, which the dependencies decide and
+ * the target tree does not, so newer state is read against an older tree.
  *
  * The large entry keeps the paths it always had: the post step moves the state
  * out of the way while that entry is saved. A cache's paths are part of what
  * identifies it, so entries saved by earlier versions of the action are still
- * found, with the state inside them.
+ * found, with the state inside them. Earlier versions saved the state as
+ * `<large key>-incremental`, which the prefix restore also finds.
  *
  * Losing this entry costs time and nothing else: rustc compiles a crate with no
  * incremental state from scratch.
  */
 import {randomUUID} from 'node:crypto'
+import {lstatSync, readdirSync} from 'node:fs'
 import {rename, rm} from 'node:fs/promises'
 import path from 'node:path'
 import {MAX_CACHE_KEY_LENGTH} from './lib.js'
@@ -27,14 +38,51 @@ export function incrementalDirectory(mbxCache: string): string {
   return path.join(mbxCache, 'incremental')
 }
 
-/** The key of the cache entry that holds the incremental state of the entry saved as `key`. */
-export function incrementalEntryKey(key: string): string {
+/**
+ * The prefix of the keys of the entries that hold the incremental state used
+ * with the large entry saved as `key`. Also the whole key an earlier version
+ * saved that state under.
+ */
+export function incrementalEntryPrefix(key: string): string {
   return `${key}-incremental`
 }
 
-/** Whether `key` is short enough to have a state entry; if not, its large entry carries the state. */
-function hasIncrementalEntry(key: string): boolean {
-  return incrementalEntryKey(key).length <= MAX_CACHE_KEY_LENGTH
+/** The key the state of `revision` (a commit, or a run) is saved under. */
+export function incrementalEntryKey(key: string, revision: string): string {
+  return `${incrementalEntryPrefix(key)}-${revision}`
+}
+
+/**
+ * Whether the state of `revision` beside the large entry saved as `key` can
+ * have an entry of its own. Not when its key would be too long: the large
+ * entry then carries it.
+ */
+export function hasIncrementalEntry(key: string, revision: string): boolean {
+  return incrementalEntryKey(key, revision).length <= MAX_CACHE_KEY_LENGTH
+}
+
+/**
+ * The keys to restore the state beside the large entry restored as `key`
+ * with, or nothing when no state entry can exist beside it.
+ *
+ * Entries keyed on a revision come first, newest first, under the prefix
+ * that ends in a hyphen: an entry an earlier version saved has exactly the
+ * other prefix as its key, and a restore key that matches a key exactly wins
+ * over newer entries it is only a prefix of. That entry is restored only when
+ * none keyed on a revision exists, and also when this revision's own key is
+ * too long, since an earlier version could save it under a shorter key.
+ */
+export function incrementalRestoreKeys(
+  key: string,
+  revision: string
+): {key: string; restoreKeys: string[]} | undefined {
+  const legacy = incrementalEntryPrefix(key)
+  if (legacy.length > MAX_CACHE_KEY_LENGTH) return undefined
+  const revisions = `${legacy}-`
+  const restoreKeys = revisions.length <= MAX_CACHE_KEY_LENGTH ? [revisions, legacy] : [legacy]
+  return hasIncrementalEntry(key, revision)
+    ? {key: incrementalEntryKey(key, revision), restoreKeys}
+    : {key: legacy, restoreKeys: restoreKeys.filter(restoreKey => restoreKey !== legacy)}
 }
 
 function message(error: unknown): string {
@@ -52,12 +100,14 @@ export async function saveWithoutIncremental<T>(deps: {
   mbxCache: string
   /** The key of the large entry. */
   key: string
+  /** What the state's own entry is saved under beside it. */
+  revision: string
   parent: string
   save: () => Promise<T>
   warn: (message: string) => void
 }): Promise<{saved: T; apart: boolean}> {
   const directory = incrementalDirectory(deps.mbxCache)
-  if (!directoryHasEntries(directory) || !hasIncrementalEntry(deps.key)) {
+  if (!directoryHasEntries(directory) || !hasIncrementalEntry(deps.key, deps.revision)) {
     return {saved: await deps.save(), apart: false}
   }
   const aside = path.join(deps.parent, `mbx-incremental-aside-${randomUUID()}`)
@@ -87,19 +137,20 @@ export async function saveWithoutIncremental<T>(deps: {
 }
 
 /**
- * Saves the incremental state as the entry that belongs to `key`. Never throws:
- * without it, a later job compiles from scratch.
+ * Saves the incremental state of `revision` beside the large entry saved as
+ * `key`. Never throws: without it, a later job compiles from scratch.
  */
 export async function saveIncrementalEntry(deps: {
   mbxCache: string
   key: string
+  revision: string
   save: (paths: string[], key: string) => Promise<number>
   info: (message: string) => void
   now?: () => number
 }): Promise<void> {
   const now = deps.now ?? Date.now
   const started = now()
-  const entry = incrementalEntryKey(deps.key)
+  const entry = incrementalEntryKey(deps.key, deps.revision)
   try {
     const cacheId = await deps.save([incrementalDirectory(deps.mbxCache)], entry)
     if (cacheId !== -1) {
@@ -122,24 +173,31 @@ export type IncrementalRestore =
   | 'missing'
 
 /**
- * Restores the incremental state of the cache restored as `restoredKey`, unless
- * that cache holds it already, or this job's restore plan says no workspace
- * unit will be rebuilt. A job that saves the cache has no plan and always
- * restores it. Never throws.
+ * Restores the newest incremental state saved beside the cache restored as
+ * `restoredKey`, unless that cache holds it already, or this job's restore plan
+ * says no workspace unit will be rebuilt. A job that saves the cache has no
+ * plan and always restores it. Never throws.
  */
 export async function restoreIncrementalEntry(deps: {
   mbxCache: string
   restoredKey: string
+  /** This run's revision: its own state, saved by an earlier attempt, comes first. */
+  revision: string
   targetDirectory: string
   /** The plan the large entry was restored with, if it was restored selectively. */
   selective: SelectiveRestore | undefined
   env: NodeJS.ProcessEnv
-  restore: (paths: string[], key: string) => Promise<string | undefined>
+  /**
+   * Restores the entry saved as `key`, or else the newest one whose key starts
+   * with one of `restoreKeys`, and returns the key it restored.
+   */
+  restore: (paths: string[], key: string, restoreKeys: string[]) => Promise<string | undefined>
   info: (message: string) => void
   warn: (message: string) => void
 }): Promise<IncrementalRestore> {
   const directory = incrementalDirectory(deps.mbxCache)
-  if (directoryHasEntries(directory) || !hasIncrementalEntry(deps.restoredKey)) return 'carried'
+  const keys = incrementalRestoreKeys(deps.restoredKey, deps.revision)
+  if (directoryHasEntries(directory) || !keys) return 'carried'
   // A plan that was recorded for another tree says nothing about this one.
   const selective =
     deps.selective && restoredTreeMatchesPlan(deps.targetDirectory, deps.selective)
@@ -149,14 +207,16 @@ export async function restoreIncrementalEntry(deps: {
     deps.info('Not downloading the incremental state: no workspace unit will be rebuilt')
     return 'not-needed'
   }
-  const key = incrementalEntryKey(deps.restoredKey)
-  /** Whether the entry was restored; a failure leaves nothing behind. */
-  const attempt = async (wrapper: string | undefined): Promise<boolean | 'failed'> => {
+  /** The key that was restored; a failure leaves nothing behind. */
+  const attempt = async (
+    wrapper: string | undefined
+  ): Promise<{key: string} | 'missing' | 'failed'> => {
     const searchPath = deps.env.PATH
     if (wrapper) deps.env.PATH = `${wrapper}${path.delimiter}${searchPath ?? ''}`
     let failure: string | undefined
     try {
-      if ((await deps.restore([directory], key)) !== undefined) return true
+      const restored = await deps.restore([directory], keys.key, keys.restoreKeys)
+      if (restored !== undefined) return {key: restored}
     } catch (error) {
       failure = message(error)
     } finally {
@@ -165,7 +225,7 @@ export async function restoreIncrementalEntry(deps: {
         else deps.env.PATH = searchPath
       }
     }
-    if (failure === undefined && !directoryHasEntries(directory)) return false
+    if (failure === undefined && !directoryHasEntries(directory)) return 'missing'
     deps.warn(
       `Could not restore the incremental state${failure === undefined ? '' : ` (${failure})`}`
     )
@@ -177,13 +237,51 @@ export async function restoreIncrementalEntry(deps: {
     return 'failed'
   }
   // As for the large entry: leave out the state of crates that will not be
-  // compiled, and try again whole when that did not work.
+  // compiled, and try again whole when that did not work. The plan names the
+  // state files the large entry's save saw; a newer entry's other files are
+  // restored, which costs extraction and nothing else.
   let restored = await attempt(selective?.wrapper.directory)
   if (restored === 'failed' && selective) restored = await attempt(undefined)
-  if (restored === true) {
-    deps.info(`Restored the incremental state from ${key}`)
+  if (typeof restored === 'object') {
+    deps.info(`Restored the incremental state from ${restored.key}`)
     return 'restored'
   }
   deps.info('No incremental state was restored; crates that are compiled start from scratch')
   return 'missing'
+}
+
+/**
+ * Whether anything in the incremental state was written or removed after
+ * `since`, a time in milliseconds taken once the state was restored.
+ *
+ * Extraction gives every file and directory the time it had when it was
+ * saved, so only what a compilation or a collection did since shows up: a new
+ * rustc session, a file in one, or an entry removed from a directory. A state
+ * nothing changed is the one an entry already holds, and is not saved again.
+ * A directory that cannot be read counts as changed.
+ */
+export function stateChangedSince(directory: string, since: number): boolean {
+  const visit = (current: string): boolean => {
+    let entries
+    try {
+      if (lstatSync(current).mtimeMs > since) return true
+      entries = readdirSync(current, {withFileTypes: true})
+    } catch {
+      return true
+    }
+    for (const entry of entries) {
+      const child = path.join(current, entry.name)
+      if (entry.isDirectory()) {
+        if (visit(child)) return true
+        continue
+      }
+      try {
+        if (lstatSync(child).mtimeMs > since) return true
+      } catch {
+        return true
+      }
+    }
+    return false
+  }
+  return visit(directory)
 }
