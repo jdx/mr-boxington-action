@@ -6,6 +6,7 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  utimesSync,
   writeFileSync
 } from 'node:fs'
 import {tmpdir} from 'node:os'
@@ -16,7 +17,8 @@ import {
   incrementalEntryKey,
   restoreIncrementalEntry,
   saveIncrementalEntry,
-  saveWithoutIncremental
+  saveWithoutIncremental,
+  stateChangedSince
 } from '../src/incremental-entry.js'
 import {
   findOnPath,
@@ -71,10 +73,11 @@ function restoreDeps(setup: ReturnType<typeof job>) {
   return {
     mbxCache: setup.mbxCache,
     restoredKey: 'key',
+    revision: 'abc123',
     targetDirectory: setup.targetDirectory,
     selective: undefined as SelectiveRestore | undefined,
     env: {PATH: '/usr/bin'} as NodeJS.ProcessEnv,
-    restore: vi.fn(async (_paths: string[], key: string): Promise<string | undefined> => {
+    restore: vi.fn(async (_paths: string[], key: string, _keys: string[]): Promise<string | undefined> => {
       write(path.join(setup.directory, 'dep-graph.bin'))
       return key
     }),
@@ -90,6 +93,7 @@ describe('saving', () => {
     const result = await saveWithoutIncremental({
       mbxCache: setup.mbxCache,
       key: 'key',
+      revision: 'abc123',
       parent: setup.root,
       save: async () => {
         expect(existsSync(setup.directory)).toBe(false)
@@ -109,6 +113,7 @@ describe('saving', () => {
       saveWithoutIncremental({
         mbxCache: setup.mbxCache,
         key: 'key',
+        revision: 'abc123',
         parent: setup.root,
         save: async () => {
           throw new Error('upload failed')
@@ -124,6 +129,7 @@ describe('saving', () => {
     const result = await saveWithoutIncremental({
       mbxCache: setup.mbxCache,
       key: 'key',
+      revision: 'abc123',
       parent: setup.root,
       save: async () => 7,
       warn: vi.fn()
@@ -138,6 +144,7 @@ describe('saving', () => {
     const result = await saveWithoutIncremental({
       mbxCache: setup.mbxCache,
       key: 'key',
+      revision: 'abc123',
       parent: path.join(setup.root, 'no-such-directory'),
       save: async () => {
         expect(existsSync(path.join(setup.directory, 'dep-graph.bin'))).toBe(true)
@@ -154,7 +161,8 @@ describe('saving', () => {
     write(path.join(setup.directory, 'dep-graph.bin'))
     const result = await saveWithoutIncremental({
       mbxCache: setup.mbxCache,
-      key: 'k'.repeat(501),
+      key: 'k'.repeat(501 - 'abc123'.length),
+      revision: 'abc123',
       parent: setup.root,
       save: async () => {
         expect(existsSync(path.join(setup.directory, 'dep-graph.bin'))).toBe(true)
@@ -165,10 +173,17 @@ describe('saving', () => {
     expect(result).toEqual({saved: 7, apart: false})
   })
 
-  it('saves the state under the key of the large entry', async () => {
+  it('saves the state under the key of the large entry and the revision', async () => {
     const save = vi.fn(async () => 9)
-    await saveIncrementalEntry({mbxCache: '/cache', key: 'key', save, info: vi.fn()})
-    expect(save).toHaveBeenCalledWith([incrementalDirectory('/cache')], incrementalEntryKey('key'))
+    await saveIncrementalEntry({
+      mbxCache: '/cache',
+      key: 'key',
+      revision: 'abc123',
+      save,
+      info: vi.fn()
+    })
+    expect(save).toHaveBeenCalledWith([incrementalDirectory('/cache')], 'key-incremental-abc123')
+    expect(incrementalEntryKey('key', 'abc123')).toBe('key-incremental-abc123')
   })
 
   it('does not fail the job when the state cannot be saved', async () => {
@@ -176,6 +191,7 @@ describe('saving', () => {
     await saveIncrementalEntry({
       mbxCache: '/cache',
       key: 'key',
+      revision: 'abc123',
       save: async () => {
         throw new Error('no room')
       },
@@ -186,12 +202,24 @@ describe('saving', () => {
 })
 
 describe('restoring', () => {
-  it('restores the entry of the restored key when there is no plan', async () => {
+  it("restores this revision's state, or the newest beside the restored key, when there is no plan", async () => {
     const setup = job()
     const deps = restoreDeps(setup)
     await expect(restoreIncrementalEntry(deps)).resolves.toBe('restored')
-    expect(deps.restore).toHaveBeenCalledWith([setup.directory], 'key-incremental')
+    expect(deps.restore).toHaveBeenCalledWith([setup.directory], 'key-incremental-abc123', [
+      'key-incremental'
+    ])
     expect(deps.env.PATH).toBe('/usr/bin')
+  })
+
+  it('names the entry it restored, which can be an older revision or an earlier version', async () => {
+    const deps = restoreDeps(job())
+    deps.restore.mockImplementation(async () => {
+      write(path.join(incrementalDirectory(deps.mbxCache), 'dep-graph.bin'))
+      return 'key-incremental'
+    })
+    await expect(restoreIncrementalEntry(deps)).resolves.toBe('restored')
+    expect(deps.info).toHaveBeenCalledWith('Restored the incremental state from key-incremental')
   })
 
   it('downloads nothing when no workspace unit will be rebuilt', async () => {
@@ -270,7 +298,7 @@ describe('restoring', () => {
 
   it('looks for no second entry under a key too long to have one', async () => {
     const deps = restoreDeps(job())
-    deps.restoredKey = 'k'.repeat(501)
+    deps.restoredKey = 'k'.repeat(501 - '-abc123'.length)
     await expect(restoreIncrementalEntry(deps)).resolves.toBe('carried')
     expect(deps.restore).not.toHaveBeenCalled()
   })
@@ -279,6 +307,47 @@ describe('restoring', () => {
     const deps = restoreDeps(job())
     deps.restore.mockRejectedValue(new Error('service down'))
     await expect(restoreIncrementalEntry(deps)).resolves.toBe('missing')
+  })
+})
+
+describe('telling whether the state changed since it was restored', () => {
+  /** A restored state: every file and directory with the time it was saved at. */
+  function restored() {
+    const setup = job()
+    const session = path.join(setup.directory, 'unit', 's-1')
+    write(path.join(session, 'dep-graph.bin'))
+    const saved = new Date('2026-01-01T00:00:00Z')
+    for (const entry of [
+      path.join(session, 'dep-graph.bin'),
+      session,
+      path.join(setup.directory, 'unit'),
+      setup.directory
+    ]) {
+      utimesSync(entry, saved, saved)
+    }
+    return {...setup, session, restoredAt: Date.parse('2026-06-01T00:00:00Z')}
+  }
+
+  it('says no for a state as it was extracted', () => {
+    const state = restored()
+    expect(stateChangedSince(state.directory, state.restoredAt)).toBe(false)
+  })
+
+  it('says yes once a compilation writes a session', () => {
+    const state = restored()
+    write(path.join(state.directory, 'unit', 's-2', 'dep-graph.bin'))
+    expect(stateChangedSince(state.directory, state.restoredAt)).toBe(true)
+  })
+
+  it('says yes once a collection removes a session', () => {
+    const state = restored()
+    rmSync(state.session, {recursive: true})
+    expect(stateChangedSince(state.directory, state.restoredAt)).toBe(true)
+  })
+
+  it('says yes for a directory it cannot read', () => {
+    const state = restored()
+    expect(stateChangedSince(path.join(state.root, 'missing'), state.restoredAt)).toBe(true)
   })
 })
 

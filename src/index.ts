@@ -36,7 +36,6 @@ import {
   normalizedVersion,
   parseBackend,
   parseGithubCacheMode,
-  parseSaveWhen,
   parsedMbxVersion,
   primaryCacheKey,
   pullRequestRestoreKey,
@@ -81,9 +80,11 @@ import {
 import {withCompressionWrapper, writeCompressionWrapper} from './compression-threads.js'
 import {raiseDirtyPageLimits} from './dirty-limits.js'
 import {
+  incrementalDirectory,
   restoreIncrementalEntry,
   saveIncrementalEntry,
-  saveWithoutIncremental
+  saveWithoutIncremental,
+  stateChangedSince
 } from './incremental-entry.js'
 import {
   PLAN_ERROR,
@@ -180,6 +181,10 @@ const SOURCE_TIMES_STATE = 'mbx-source-times'
 /** The saved times whose generated files the main step put back and kept. */
 const CARRIED_STATE = 'mbx-carried-files'
 const SOURCE_TIMES_ENTRY_STATE = 'mbx-source-times-entry'
+/** The revision the incremental state's own entry is saved under. */
+const INCREMENTAL_REVISION_STATE = 'mbx-incremental-revision'
+/** When the main step restored the incremental state's own entry, in milliseconds. */
+const INCREMENTAL_RESTORED_AT_STATE = 'mbx-incremental-restored-at'
 const CACHE_ARCHIVE_NAME = 'github-actions-cache-v1.tar'
 // A directory rather than a tar. `actions/cache` archives whatever path it is
 // given, so a tar inside its archive means every byte is written twice on
@@ -446,14 +451,14 @@ async function configureRemote(mbx: string): Promise<RemoteStatus> {
 }
 
 /**
- * The dependency digest that replaces the commit in the generated key, logged
- * with what went into it.
+ * The dependency digest that replaces the commit in the generated key of the
+ * `target` payload, logged with what went into it.
  */
 function describedDependencyKey(cargoWorkspace: string): string | undefined {
   const key = dependencyKey({cargoWorkspace, env: process.env, git: runGit})
   if ('manifestsUnlisted' in key) {
     core.warning(
-      `save-when: dependencies-change could not list the workspace's Cargo.toml files with git ` +
+      `Could not list the workspace's Cargo.toml files with git ` +
         `(${key.manifestsUnlisted}); keying the cache on the commit instead`
     )
     return undefined
@@ -468,7 +473,6 @@ function describedDependencyKey(cargoWorkspace: string): string | undefined {
 async function main(): Promise<void> {
   const backend = parseBackend(core.getInput('backend'))
   const githubCacheMode = parseGithubCacheMode(core.getInput('github-cache-mode'))
-  const saveWhen = parseSaveWhen(core.getInput('save-when'))
   const isolateObjectsCache = core.getBooleanInput('isolate-objects-cache')
   const cleanTargetBeforeExport = core.getBooleanInput('clean-target-before-export')
   validateCleanTargetBeforeExport(cleanTargetBeforeExport, isolateObjectsCache)
@@ -662,14 +666,19 @@ async function main(): Promise<void> {
     throw new Error(`working-directory ${JSON.stringify(cargoWorkspace)} is not a directory`)
   }
   const cacheKeyInput = core.getInput('cache-key')
+  // The target tree is saved again only when the dependencies change; the
+  // incremental state, which keeps a newer tree's worth of compilation, has
+  // an entry of its own keyed on the commit (see `incremental-entry.ts`).
   const dependencySegment =
-    saveWhen === 'dependencies-change' && !cacheKeyInput
-      ? describedDependencyKey(cargoWorkspace)
-      : undefined
-  if (saveWhen === 'dependencies-change' && cacheKeyInput) {
-    core.warning('save-when: dependencies-change has no effect with cache-key, which is used as given')
-  }
+    targetCache && !cacheKeyInput ? describedDependencyKey(cargoWorkspace) : undefined
   const baseSha = context.payload.pull_request?.base.sha ?? context.sha
+  const incrementalRevision = cacheRevision(
+    context.eventName,
+    baseSha,
+    save,
+    context.runId,
+    context.runAttempt
+  )
   const sha = cacheRevision(
     context.eventName,
     baseSha,
@@ -825,21 +834,26 @@ async function main(): Promise<void> {
       restoredKey = await restoreEntry()
     }
     if (restoredKey && targetSettings?.cacheDirectory) {
-      await restoreIncrementalEntry({
+      const incrementalRestore = await restoreIncrementalEntry({
         mbxCache: targetSettings.cacheDirectory,
         restoredKey,
+        revision: incrementalRevision,
         targetDirectory,
         selective,
         env: process.env,
-        restore: (paths, key) =>
+        restore: (paths, key, keys) =>
           restoreArchiveInMemory(
             memoryDirectory,
-            () => cache.restoreCache(paths, key),
+            () => cache.restoreCache(paths, key, keys),
             archiveDeps
           ),
         info: message => core.info(message),
         warn: message => core.warning(message)
       })
+      // Only a state that came from its own entry can be one an entry holds.
+      if (incrementalRestore === 'restored') {
+        core.saveState(INCREMENTAL_RESTORED_AT_STATE, String(Date.now()))
+      }
     }
     if (warm && warmDirectory) {
       const started = await warm
@@ -953,6 +967,7 @@ async function main(): Promise<void> {
   }
   core.saveState(CACHE_KEY_STATE, primaryKey)
   core.saveState(CACHE_HIT_STATE, hit ? 'true' : 'false')
+  core.saveState(INCREMENTAL_REVISION_STATE, incrementalRevision)
   core.saveState(CLEAN_TARGET_BEFORE_EXPORT_STATE, cleanTargetBeforeExport ? 'true' : 'false')
   core.saveState(
     POST_STATE,
@@ -1218,6 +1233,10 @@ async function post(): Promise<void> {
       const cargoWorkspace = core.getState(CARGO_WORKSPACE_STATE) || process.cwd()
       await saveSourceTimesEntry(path.join(cargoWorkspace, 'target'), primaryKey, savedTimes)
     }
+    // The target tree is the one the entry holds, but the incremental state
+    // has moved on with every crate this job compiled.
+    const mbxCache = core.getState(TARGET_MBX_CACHE_STATE)
+    if (mbxCache) await saveIncrementalAfterHit(primaryKey, mbxCache)
     return
   }
   const mbx = core.getState(MBX_STATE)
@@ -1345,7 +1364,7 @@ async function post(): Promise<void> {
         parent: process.env.RUNNER_TEMP || tmpdir()
       }),
       process.env,
-      () => saveTargetEntries(paths, primaryKey, mbxCache)
+      () => saveTargetEntries(paths, primaryKey, mbxCache, core.getState(INCREMENTAL_REVISION_STATE))
     )
     core.info(`Saved mbx target cache ${primaryKey} (ID ${cacheId})`)
     core.info(describeSaveTimes({started, listed, prepared, saved: Date.now()}))
@@ -1384,25 +1403,90 @@ async function post(): Promise<void> {
  * its own, so that a job that compiles no workspace crate can leave it. Returns
  * the large entry's cache ID.
  */
-async function saveTargetEntries(paths: string[], key: string, mbxCache: string): Promise<number> {
+async function saveTargetEntries(
+  paths: string[],
+  key: string,
+  mbxCache: string,
+  revision: string
+): Promise<number> {
   if (!mbxCache) return cache.saveCache(paths, key)
   const {saved, apart} = await saveWithoutIncremental({
     mbxCache,
     key,
+    revision,
     parent: process.env.RUNNER_TEMP || tmpdir(),
     save: () => cache.saveCache(paths, key),
     warn: message => core.warning(message)
   })
-  // Not when another job's entry took the key: this is not its state.
-  if (apart && saved !== -1) {
+  // Also when another job's entry took the key: mbx names a crate's state by
+  // its rustc invocation, which the target tree does not decide, so this
+  // job's state serves a job that restores the other one's tree.
+  if (apart && !incrementalStateUnchanged(mbxCache)) {
     await saveIncrementalEntry({
       mbxCache,
       key,
+      revision,
       save: (statePaths, stateKey) => cache.saveCache(statePaths, stateKey),
       info: message => core.info(message)
     })
   }
   return saved
+}
+
+/**
+ * Whether the incremental state is the one this job restored from its own
+ * entry, with nothing compiled or collected since: a later job finds that
+ * entry already.
+ */
+function incrementalStateUnchanged(mbxCache: string): boolean {
+  const restoredAt = Number(core.getState(INCREMENTAL_RESTORED_AT_STATE))
+  if (!restoredAt) return false
+  if (stateChangedSince(incrementalDirectory(mbxCache), restoredAt)) return false
+  core.info('The incremental state is as it was restored; not saving it again')
+  return true
+}
+
+/**
+ * After an exact hit on the target tree, saves the incremental state on its
+ * own, as a save that misses would: collected first, so state no build used
+ * for a week is not carried on.
+ */
+async function saveIncrementalAfterHit(key: string, mbxCache: string): Promise<void> {
+  const revision = core.getState(INCREMENTAL_REVISION_STATE)
+  const directory = incrementalDirectory(mbxCache)
+  if (!revision || !directoryHasEntries(directory)) return
+  const mbx = core.getState(MBX_STATE)
+  const cargoWorkspace = core.getState(CARGO_WORKSPACE_STATE) || process.cwd()
+  const toolDirectory = targetToolDirectory(process.env, homedir())
+  // The target directory is not saved, so its records are not kept for the
+  // collection, which then leaves its build units alone.
+  await prepareCarriedIncrementalState({
+    reduce: () => reduceMbxCacheToIncremental(mbxCache, toolDirectory, process.platform),
+    collect: async () => {
+      if (!mbx) throw new Error('the action recorded no mbx executable')
+      const env = carriedStateCollectionEnv(process.env, mbxCache)
+      return exec.exec(mbx, ['gc'], {cwd: cargoWorkspace, env, ignoreReturnCode: true})
+    },
+    warn: message => core.warning(message)
+  })
+  if (!directoryHasEntries(directory) || incrementalStateUnchanged(mbxCache)) return
+  await saveIncrementalEntry({
+    mbxCache,
+    key,
+    revision,
+    save: (paths, stateKey) =>
+      withCompressionWrapper(
+        writeCompressionWrapper({
+          platform: process.platform,
+          processors: availableParallelism(),
+          zstd: findOnPath('zstd', process.env.PATH),
+          parent: process.env.RUNNER_TEMP || tmpdir()
+        }),
+        process.env,
+        () => cache.saveCache(paths, stateKey)
+      ),
+    info: message => core.info(message)
+  })
 }
 
 /**

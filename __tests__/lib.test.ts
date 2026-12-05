@@ -8,7 +8,6 @@ import {
   describeSaveTimes,
   cacheRevision,
   canReuseCachedMbx,
-  parseSaveWhen,
   callingCard,
   cargoTargetDirectory,
   effectiveRestoreKeys,
@@ -375,13 +374,6 @@ describe('save policy', () => {
         'deps-0123456789abcdef'
       )
     }
-  })
-
-  it('parses save-when', () => {
-    expect(parseSaveWhen('')).toBe('every-run')
-    expect(parseSaveWhen('every-run')).toBe('every-run')
-    expect(parseSaveWhen(' dependencies-change ')).toBe('dependencies-change')
-    expect(() => parseSaveWhen('weekly')).toThrow(/save-when/)
   })
 
   it('saves only default-branch pushes by default', () => {
