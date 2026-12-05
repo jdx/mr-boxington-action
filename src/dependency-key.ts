@@ -25,12 +25,18 @@ export const DEPENDENCY_ROOT_FILES = [
 
 /**
  * Environment variables that change what Cargo, rustc or a C compiler
- * produces. Names the action itself exports (`MBX_*`), cosmetic settings and
- * credentials, which can rotate without changing a build, are left out.
+ * produces. The C compiler variables come in the forms the `cc` crate reads:
+ * `CC`, `CC_<target>` and `CC-<target>` (a target triple can hold hyphens and
+ * periods), and `HOST_CC` or `TARGET_CC`. Names the action itself exports
+ * (`MBX_*`), cosmetic settings and credentials, which can rotate without
+ * changing a build, are left out.
  */
 export function dependencyEnvironmentName(name: string): boolean {
   if (name.startsWith('CARGO_TERM_') || /(_TOKEN|_SECRET|_PASSWORD)$/.test(name)) return false
-  return /^(RUST\w*|CARGO_\w+|(CC|CXX|AR|CFLAGS|CXXFLAGS|CPPFLAGS|LDFLAGS)(_\w+)?)$/.test(name)
+  return (
+    /^(RUST\w*|CARGO_\w+)$/.test(name) ||
+    /^((HOST|TARGET)_)?(CC|CXX|AR|CFLAGS|CXXFLAGS|CPPFLAGS|LDFLAGS)([_-][\w.-]+)?$/.test(name)
+  )
 }
 
 export interface DependencyKeyOptions {
@@ -40,20 +46,27 @@ export interface DependencyKeyOptions {
   git: (args: string[]) => string
 }
 
-export interface DependencyKey {
-  /** `deps-` and the first 16 hex digits of the digest. */
-  segment: string
-  /** The files that went into it, relative to the workspace, sorted. */
-  files: string[]
-  /** Set when git could not list the workspace's manifests. */
-  manifestsUnlisted?: string
-}
+export type DependencyKey =
+  | {
+      /** `deps-` and the first 16 hex digits of the digest. */
+      segment: string
+      /** The files that went into it, relative to the workspace, sorted. */
+      files: string[]
+    }
+  | {
+      /**
+       * Why git could not list the workspace's manifests. A digest without
+       * them would stay the same when a member's manifest changes, and the
+       * stale entry would then be an exact hit, so there is no segment and the
+       * key keeps the commit.
+       */
+      manifestsUnlisted: string
+    }
 
 export function dependencyKey(options: DependencyKeyOptions): DependencyKey {
   const files = new Set(
     DEPENDENCY_ROOT_FILES.filter(file => existsSync(path.join(options.cargoWorkspace, file)))
   )
-  let manifestsUnlisted: string | undefined
   try {
     const listed = options.git([
       '-C',
@@ -67,7 +80,7 @@ export function dependencyKey(options: DependencyKeyOptions): DependencyKey {
       if (file && existsSync(path.join(options.cargoWorkspace, file))) files.add(file)
     }
   } catch (error) {
-    manifestsUnlisted = error instanceof Error ? error.message : String(error)
+    return {manifestsUnlisted: error instanceof Error ? error.message : String(error)}
   }
   const sorted = [...files].sort()
   const hash = createHash('sha256')
@@ -77,9 +90,5 @@ export function dependencyKey(options: DependencyKeyOptions): DependencyKey {
   }
   const names = Object.keys(options.env).filter(dependencyEnvironmentName).sort()
   for (const name of names) hash.update(`env\0${name}\0${options.env[name] ?? ''}\0`)
-  return {
-    segment: `deps-${hash.digest('hex').slice(0, 16)}`,
-    files: sorted,
-    ...(manifestsUnlisted === undefined ? {} : {manifestsUnlisted})
-  }
+  return {segment: `deps-${hash.digest('hex').slice(0, 16)}`, files: sorted}
 }

@@ -277,8 +277,11 @@ a digest of what decides the dependency builds instead:
 The digest covers `Cargo.lock`, every `Cargo.toml` git tracks in the workspace,
 `.cargo/config` or `.cargo/config.toml`, `rust-toolchain` or
 `rust-toolchain.toml` and `.mbx.toml` at the workspace root, and the job's
-`RUST*`, `CARGO_*` and C compiler variables (`CC`, `CFLAGS` and the like) as
-they are when the action runs. The toolchain is already part of the key. A run
+`RUST*`, `CARGO_*` and C compiler variables (`CC`, `CFLAGS` and the like,
+including their `CC_<target>`, `HOST_` and `TARGET_` forms) as they are when the
+action runs. The toolchain is already part of the key. When git cannot list the
+workspace's `Cargo.toml` files, the action warns and keys that run on the
+commit instead. A run
 whose digest already has an entry restores it as an exact hit and saves
 nothing, so the default branch saves a new entry only when one of those
 changes, as Swatinem/rust-cache does.

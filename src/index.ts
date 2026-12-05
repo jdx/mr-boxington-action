@@ -449,13 +449,14 @@ async function configureRemote(mbx: string): Promise<RemoteStatus> {
  * The dependency digest that replaces the commit in the generated key, logged
  * with what went into it.
  */
-function describedDependencyKey(cargoWorkspace: string): string {
+function describedDependencyKey(cargoWorkspace: string): string | undefined {
   const key = dependencyKey({cargoWorkspace, env: process.env, git: runGit})
-  if (key.manifestsUnlisted) {
-    core.info(
-      `Could not list the workspace's Cargo.toml files with git (${key.manifestsUnlisted}); ` +
-        'the dependency digest covers the files at the workspace root only'
+  if ('manifestsUnlisted' in key) {
+    core.warning(
+      `save-when: dependencies-change could not list the workspace's Cargo.toml files with git ` +
+        `(${key.manifestsUnlisted}); keying the cache on the commit instead`
     )
+    return undefined
   }
   core.info(
     `Keying the cache on dependencies (${key.segment}): ${key.files.length} files ` +

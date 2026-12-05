@@ -21,8 +21,11 @@ function workspace(): string {
   return root
 }
 
-const key = (root: string, env: NodeJS.ProcessEnv = {}) =>
-  dependencyKey({cargoWorkspace: root, env, git: runGit})
+function key(root: string, env: NodeJS.ProcessEnv = {}): {segment: string; files: string[]} {
+  const result = dependencyKey({cargoWorkspace: root, env, git: runGit})
+  if ('manifestsUnlisted' in result) throw new Error(result.manifestsUnlisted)
+  return result
+}
 
 describe('dependency key', () => {
   it('covers the lock file, every tracked manifest and the root configuration', () => {
@@ -36,7 +39,6 @@ describe('dependency key', () => {
       'Cargo.toml',
       'crates/app/Cargo.toml'
     ])
-    expect(result.manifestsUnlisted).toBeUndefined()
   })
 
   it('stays the same when only sources change', () => {
@@ -69,7 +71,7 @@ describe('dependency key', () => {
     expect(key(root, {CARGO_PROFILE_DEV_DEBUG: '0'}).segment).not.toBe(base)
   })
 
-  it('falls back to the root files when git cannot list manifests', () => {
+  it('gives no digest when git cannot list the manifests', () => {
     const root = workspace()
     const result = dependencyKey({
       cargoWorkspace: root,
@@ -78,8 +80,7 @@ describe('dependency key', () => {
         throw new Error('not a git repository')
       }
     })
-    expect(result.files).toEqual(['Cargo.lock', 'Cargo.toml'])
-    expect(result.manifestsUnlisted).toBe('not a git repository')
+    expect(result).toEqual({manifestsUnlisted: 'not a git repository'})
   })
 
   it.each([
@@ -88,6 +89,12 @@ describe('dependency key', () => {
     ['CARGO_PROFILE_RELEASE_LTO', true],
     ['CC', true],
     ['CFLAGS_x86_64_unknown_linux_gnu', true],
+    ['CC_x86_64-unknown-linux-gnu', true],
+    ['CC-aarch64-apple-darwin', true],
+    ['CFLAGS_thumbv7em-none-eabihf.custom', true],
+    ['TARGET_CFLAGS', true],
+    ['HOST_CC', true],
+    ['HOST_CC_TOKEN', false],
     ['CARGO_TERM_COLOR', false],
     ['CARGO_REGISTRIES_CRATES_IO_TOKEN', false],
     ['MBX_CACHE_DIR', false],
