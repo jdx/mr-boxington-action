@@ -15,6 +15,7 @@ import {afterEach, describe, expect, it, vi} from 'vitest'
 import {
   incrementalDirectory,
   incrementalEntryKey,
+  incrementalRestoreKeys,
   restoreIncrementalEntry,
   saveIncrementalEntry,
   saveWithoutIncremental,
@@ -201,12 +202,36 @@ describe('saving', () => {
   })
 })
 
+describe('the keys the state is restored with', () => {
+  it('put entries keyed on a revision before the exact key an earlier version saved', () => {
+    // A restore key that matches a key exactly wins over newer entries it is
+    // only a prefix of, so the earlier version's key must come last.
+    expect(incrementalRestoreKeys('key', 'abc123')).toEqual({
+      key: 'key-incremental-abc123',
+      restoreKeys: ['key-incremental-', 'key-incremental']
+    })
+  })
+
+  it("look for the earlier version's key first when this revision's would be too long", () => {
+    const key = 'k'.repeat(494)
+    expect(incrementalRestoreKeys(key, 'abc123')).toEqual({
+      key: `${key}-incremental`,
+      restoreKeys: [`${key}-incremental-`]
+    })
+  })
+
+  it('are none when even the earlier version could not have saved an entry', () => {
+    expect(incrementalRestoreKeys('k'.repeat(501), 'abc123')).toBeUndefined()
+  })
+})
+
 describe('restoring', () => {
   it("restores this revision's state, or the newest beside the restored key, when there is no plan", async () => {
     const setup = job()
     const deps = restoreDeps(setup)
     await expect(restoreIncrementalEntry(deps)).resolves.toBe('restored')
     expect(deps.restore).toHaveBeenCalledWith([setup.directory], 'key-incremental-abc123', [
+      'key-incremental-',
       'key-incremental'
     ])
     expect(deps.env.PATH).toBe('/usr/bin')
@@ -298,9 +323,19 @@ describe('restoring', () => {
 
   it('looks for no second entry under a key too long to have one', async () => {
     const deps = restoreDeps(job())
-    deps.restoredKey = 'k'.repeat(501 - '-abc123'.length)
+    deps.restoredKey = 'k'.repeat(501)
     await expect(restoreIncrementalEntry(deps)).resolves.toBe('carried')
     expect(deps.restore).not.toHaveBeenCalled()
+  })
+
+  it("restores an earlier version's entry when this revision's key would be too long", async () => {
+    const setup = job()
+    const deps = restoreDeps(setup)
+    deps.restoredKey = 'k'.repeat(494)
+    await expect(restoreIncrementalEntry(deps)).resolves.toBe('restored')
+    expect(deps.restore).toHaveBeenCalledWith([setup.directory], `${'k'.repeat(494)}-incremental`, [
+      `${'k'.repeat(494)}-incremental-`
+    ])
   })
 
   it('never throws', async () => {

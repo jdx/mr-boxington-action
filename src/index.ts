@@ -80,6 +80,7 @@ import {
 import {withCompressionWrapper, writeCompressionWrapper} from './compression-threads.js'
 import {raiseDirtyPageLimits} from './dirty-limits.js'
 import {
+  hasIncrementalEntry,
   incrementalDirectory,
   restoreIncrementalEntry,
   saveIncrementalEntry,
@@ -185,6 +186,10 @@ const SOURCE_TIMES_ENTRY_STATE = 'mbx-source-times-entry'
 const INCREMENTAL_REVISION_STATE = 'mbx-incremental-revision'
 /** When the main step restored the incremental state's own entry, in milliseconds. */
 const INCREMENTAL_RESTORED_AT_STATE = 'mbx-incremental-restored-at'
+/** The large entry key the incremental state was restored beside. */
+const INCREMENTAL_RESTORED_BESIDE_STATE = 'mbx-incremental-restored-beside'
+/** How the main step got the incremental state, an `IncrementalRestore`. */
+const INCREMENTAL_RESTORE_STATE = 'mbx-incremental-restore'
 const CACHE_ARCHIVE_NAME = 'github-actions-cache-v1.tar'
 // A directory rather than a tar. `actions/cache` archives whatever path it is
 // given, so a tar inside its archive means every byte is written twice on
@@ -851,8 +856,10 @@ async function main(): Promise<void> {
         warn: message => core.warning(message)
       })
       // Only a state that came from its own entry can be one an entry holds.
+      core.saveState(INCREMENTAL_RESTORE_STATE, incrementalRestore)
       if (incrementalRestore === 'restored') {
         core.saveState(INCREMENTAL_RESTORED_AT_STATE, String(Date.now()))
+        core.saveState(INCREMENTAL_RESTORED_BESIDE_STATE, restoredKey)
       }
     }
     if (warm && warmDirectory) {
@@ -1421,7 +1428,7 @@ async function saveTargetEntries(
   // Also when another job's entry took the key: mbx names a crate's state by
   // its rustc invocation, which the target tree does not decide, so this
   // job's state serves a job that restores the other one's tree.
-  if (apart && !incrementalStateUnchanged(mbxCache)) {
+  if (apart && !incrementalStateUnchanged(mbxCache, key)) {
     await saveIncrementalEntry({
       mbxCache,
       key,
@@ -1435,12 +1442,14 @@ async function saveTargetEntries(
 
 /**
  * Whether the incremental state is the one this job restored from its own
- * entry, with nothing compiled or collected since: a later job finds that
- * entry already.
+ * entry beside the large entry `key`, with nothing compiled or collected
+ * since: a later job restoring `key` finds that entry already. State restored
+ * beside another key, as when the dependencies changed, is saved beside this
+ * one, which a later job looks under.
  */
-function incrementalStateUnchanged(mbxCache: string): boolean {
+function incrementalStateUnchanged(mbxCache: string, key: string): boolean {
   const restoredAt = Number(core.getState(INCREMENTAL_RESTORED_AT_STATE))
-  if (!restoredAt) return false
+  if (!restoredAt || core.getState(INCREMENTAL_RESTORED_BESIDE_STATE) !== key) return false
   if (stateChangedSince(incrementalDirectory(mbxCache), restoredAt)) return false
   core.info('The incremental state is as it was restored; not saving it again')
   return true
@@ -1455,6 +1464,13 @@ async function saveIncrementalAfterHit(key: string, mbxCache: string): Promise<v
   const revision = core.getState(INCREMENTAL_REVISION_STATE)
   const directory = incrementalDirectory(mbxCache)
   if (!revision || !directoryHasEntries(directory)) return
+  // The exact entry carries the state itself, as an earlier version saved
+  // it, or the state's own key would be too long: a job restoring that entry
+  // reads no entry of the state's own, and this one is not saved again.
+  if (core.getState(INCREMENTAL_RESTORE_STATE) === 'carried' || !hasIncrementalEntry(key, revision)) {
+    core.info('The exact cache carries the incremental state; not saving it on its own')
+    return
+  }
   const mbx = core.getState(MBX_STATE)
   const cargoWorkspace = core.getState(CARGO_WORKSPACE_STATE) || process.cwd()
   const toolDirectory = targetToolDirectory(process.env, homedir())
@@ -1469,7 +1485,7 @@ async function saveIncrementalAfterHit(key: string, mbxCache: string): Promise<v
     },
     warn: message => core.warning(message)
   })
-  if (!directoryHasEntries(directory) || incrementalStateUnchanged(mbxCache)) return
+  if (!directoryHasEntries(directory) || incrementalStateUnchanged(mbxCache, key)) return
   await saveIncrementalEntry({
     mbxCache,
     key,

@@ -53,11 +53,36 @@ export function incrementalEntryKey(key: string, revision: string): string {
 }
 
 /**
- * Whether the large entry saved as `key` has a state entry of its own. Not
- * when the state's key would be too long: the large entry then carries it.
+ * Whether the state of `revision` beside the large entry saved as `key` can
+ * have an entry of its own. Not when its key would be too long: the large
+ * entry then carries it.
  */
 export function hasIncrementalEntry(key: string, revision: string): boolean {
   return incrementalEntryKey(key, revision).length <= MAX_CACHE_KEY_LENGTH
+}
+
+/**
+ * The keys to restore the state beside the large entry restored as `key`
+ * with, or nothing when no state entry can exist beside it.
+ *
+ * Entries keyed on a revision come first, newest first, under the prefix
+ * that ends in a hyphen: an entry an earlier version saved has exactly the
+ * other prefix as its key, and a restore key that matches a key exactly wins
+ * over newer entries it is only a prefix of. That entry is restored only when
+ * none keyed on a revision exists, and also when this revision's own key is
+ * too long, since an earlier version could save it under a shorter key.
+ */
+export function incrementalRestoreKeys(
+  key: string,
+  revision: string
+): {key: string; restoreKeys: string[]} | undefined {
+  const legacy = incrementalEntryPrefix(key)
+  if (legacy.length > MAX_CACHE_KEY_LENGTH) return undefined
+  const revisions = `${legacy}-`
+  const restoreKeys = revisions.length <= MAX_CACHE_KEY_LENGTH ? [revisions, legacy] : [legacy]
+  return hasIncrementalEntry(key, revision)
+    ? {key: incrementalEntryKey(key, revision), restoreKeys}
+    : {key: legacy, restoreKeys: restoreKeys.filter(restoreKey => restoreKey !== legacy)}
 }
 
 function message(error: unknown): string {
@@ -171,9 +196,8 @@ export async function restoreIncrementalEntry(deps: {
   warn: (message: string) => void
 }): Promise<IncrementalRestore> {
   const directory = incrementalDirectory(deps.mbxCache)
-  if (directoryHasEntries(directory) || !hasIncrementalEntry(deps.restoredKey, deps.revision)) {
-    return 'carried'
-  }
+  const keys = incrementalRestoreKeys(deps.restoredKey, deps.revision)
+  if (directoryHasEntries(directory) || !keys) return 'carried'
   // A plan that was recorded for another tree says nothing about this one.
   const selective =
     deps.selective && restoredTreeMatchesPlan(deps.targetDirectory, deps.selective)
@@ -183,8 +207,6 @@ export async function restoreIncrementalEntry(deps: {
     deps.info('Not downloading the incremental state: no workspace unit will be rebuilt')
     return 'not-needed'
   }
-  const key = incrementalEntryKey(deps.restoredKey, deps.revision)
-  const prefix = incrementalEntryPrefix(deps.restoredKey)
   /** The key that was restored; a failure leaves nothing behind. */
   const attempt = async (
     wrapper: string | undefined
@@ -193,7 +215,7 @@ export async function restoreIncrementalEntry(deps: {
     if (wrapper) deps.env.PATH = `${wrapper}${path.delimiter}${searchPath ?? ''}`
     let failure: string | undefined
     try {
-      const restored = await deps.restore([directory], key, [prefix])
+      const restored = await deps.restore([directory], keys.key, keys.restoreKeys)
       if (restored !== undefined) return {key: restored}
     } catch (error) {
       failure = message(error)
