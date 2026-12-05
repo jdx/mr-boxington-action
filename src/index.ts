@@ -9,6 +9,7 @@ import {spawn} from 'node:child_process'
 import {constants, existsSync, readFileSync} from 'node:fs'
 import {availableParallelism, homedir, tmpdir} from 'node:os'
 import path from 'node:path'
+import {dependencyKey} from './dependency-key.js'
 import {flushed, runStep} from './exit.js'
 import {
   aliasedInput,
@@ -29,11 +30,13 @@ import {
   targetShareOutDirDefault,
   githubApiHeaders,
   githubTokenValue,
+  incrementalOffExports,
   isEmptyExport,
   mbxReleaseToInstall,
   normalizedVersion,
   parseBackend,
   parseGithubCacheMode,
+  parseSaveWhen,
   parsedMbxVersion,
   primaryCacheKey,
   pullRequestRestoreKey,
@@ -442,9 +445,30 @@ async function configureRemote(mbx: string): Promise<RemoteStatus> {
   return status
 }
 
+/**
+ * The dependency digest that replaces the commit in the generated key, logged
+ * with what went into it.
+ */
+function describedDependencyKey(cargoWorkspace: string): string | undefined {
+  const key = dependencyKey({cargoWorkspace, env: process.env, git: runGit})
+  if ('manifestsUnlisted' in key) {
+    core.warning(
+      `save-when: dependencies-change could not list the workspace's Cargo.toml files with git ` +
+        `(${key.manifestsUnlisted}); keying the cache on the commit instead`
+    )
+    return undefined
+  }
+  core.info(
+    `Keying the cache on dependencies (${key.segment}): ${key.files.length} files ` +
+      `(${key.files.join(', ') || 'none'}) and the build's environment`
+  )
+  return key.segment
+}
+
 async function main(): Promise<void> {
   const backend = parseBackend(core.getInput('backend'))
   const githubCacheMode = parseGithubCacheMode(core.getInput('github-cache-mode'))
+  const saveWhen = parseSaveWhen(core.getInput('save-when'))
   const isolateObjectsCache = core.getBooleanInput('isolate-objects-cache')
   const cleanTargetBeforeExport = core.getBooleanInput('clean-target-before-export')
   validateCleanTargetBeforeExport(cleanTargetBeforeExport, isolateObjectsCache)
@@ -476,8 +500,15 @@ async function main(): Promise<void> {
   if (githubToken) core.setSecret(githubToken)
   let installed = targetCache ? undefined : await setupMbx(core.getInput('version'), githubToken)
   const toolDirectory = targetToolDirectory(process.env, homedir())
+  const incremental = core.getBooleanInput('incremental')
   const targetSettings = targetCache
-    ? targetModeSettings(toolDirectory, core.getInput('cache-links'), process.platform, process.env)
+    ? targetModeSettings(
+        toolDirectory,
+        core.getInput('cache-links'),
+        process.platform,
+        process.env,
+        incremental
+      )
     : undefined
   if (targetSettings) {
     for (const [name, value] of targetSettings.exports) core.exportVariable(name, value)
@@ -489,6 +520,10 @@ async function main(): Promise<void> {
   } else {
     const cacheLinks = cacheLinksValue(core.getInput('cache-links'), process.platform)
     if (cacheLinks !== undefined) core.exportVariable('MBX_CACHE_LINKS', cacheLinks)
+    if (!incremental) {
+      for (const [name, value] of incrementalOffExports(process.env)) core.exportVariable(name, value)
+      core.info('Workspace crates keep no incremental state: the incremental input is false')
+    }
   }
 
   if (backend === 'local') {
@@ -621,17 +656,37 @@ async function main(): Promise<void> {
       protectedBranch: core.getBooleanInput('save-on-protected-branch')
     }
   )
+  const targetDirectory = cargoTargetDirectory(core.getInput('working-directory'))
+  const cargoWorkspace = path.dirname(targetDirectory)
+  if (targetCache && !(await isDirectory(cargoWorkspace))) {
+    throw new Error(`working-directory ${JSON.stringify(cargoWorkspace)} is not a directory`)
+  }
+  const cacheKeyInput = core.getInput('cache-key')
+  const dependencySegment =
+    saveWhen === 'dependencies-change' && !cacheKeyInput
+      ? describedDependencyKey(cargoWorkspace)
+      : undefined
+  if (saveWhen === 'dependencies-change' && cacheKeyInput) {
+    core.warning('save-when: dependencies-change has no effect with cache-key, which is used as given')
+  }
   const baseSha = context.payload.pull_request?.base.sha ?? context.sha
-  const sha = cacheRevision(context.eventName, baseSha, save, context.runId, context.runAttempt)
+  const sha = cacheRevision(
+    context.eventName,
+    baseSha,
+    save,
+    context.runId,
+    context.runAttempt,
+    dependencySegment
+  )
   const primaryKey = primaryCacheKey(
-    core.getInput('cache-key'),
+    cacheKeyInput,
     core.getInput('cache-key-suffix'),
     generatedKey(process.platform, process.arch, generation, toolchain, sha)
   )
   const explicitRestoreKeys = core.getMultilineInput('restore-keys').filter(Boolean)
   const generatedRestoreKeys: string[] = []
   if (explicitRestoreKeys.length === 0) {
-    if (save && context.eventName === 'pull_request') {
+    if (save && context.eventName === 'pull_request' && !dependencySegment) {
       generatedRestoreKeys.push(
         pullRequestRestoreKey(process.platform, process.arch, generation, toolchain, baseSha)
       )
@@ -642,11 +697,6 @@ async function main(): Promise<void> {
   }
   const restoreKeys = effectiveRestoreKeys(explicitRestoreKeys, generatedRestoreKeys)
   const cargoHome = process.env.CARGO_HOME || path.join(homedir(), '.cargo')
-  const targetDirectory = cargoTargetDirectory(core.getInput('working-directory'))
-  const cargoWorkspace = path.dirname(targetDirectory)
-  if (targetCache && !(await isDirectory(cargoWorkspace))) {
-    throw new Error(`working-directory ${JSON.stringify(cargoWorkspace)} is not a directory`)
-  }
   const targetPaths = [
     targetDirectory,
     path.join(cargoHome, 'registry'),

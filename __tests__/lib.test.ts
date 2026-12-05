@@ -8,6 +8,7 @@ import {
   describeSaveTimes,
   cacheRevision,
   canReuseCachedMbx,
+  parseSaveWhen,
   callingCard,
   cargoTargetDirectory,
   effectiveRestoreKeys,
@@ -18,6 +19,7 @@ import {
   targetShareOutDirDefault,
   githubApiHeaders,
   githubTokenValue,
+  incrementalOffExports,
   isEmptyExport,
   mbxReleaseToInstall,
   normalizedVersion,
@@ -362,6 +364,26 @@ describe('save policy', () => {
     expect(cacheRevision('push', 'abc123', true, 42, 3)).toBe('abc123')
   })
 
+  it('keys every run on the dependency digest when one is given', () => {
+    for (const [event, save] of [
+      ['push', true],
+      ['pull_request', true],
+      ['workflow_dispatch', true],
+      ['pull_request', false]
+    ] as const) {
+      expect(cacheRevision(event, 'abc123', save, 42, 3, 'deps-0123456789abcdef')).toBe(
+        'deps-0123456789abcdef'
+      )
+    }
+  })
+
+  it('parses save-when', () => {
+    expect(parseSaveWhen('')).toBe('every-run')
+    expect(parseSaveWhen('every-run')).toBe('every-run')
+    expect(parseSaveWhen(' dependencies-change ')).toBe('dependencies-change')
+    expect(() => parseSaveWhen('weekly')).toThrow(/save-when/)
+  })
+
   it('saves only default-branch pushes by default', () => {
     expect(saves('push', 'refs/heads/main')).toBe(true)
     expect(saves('push', 'refs/heads/main', {defaultBranch: undefined})).toBe(false)
@@ -544,6 +566,29 @@ describe('target mode settings', () => {
       ],
       skipped
     })
+  })
+
+  it('turns incremental state off when the incremental input is false', () => {
+    expect(targetModeSettings(tool, 'auto', 'linux', {}, false)).toEqual({
+      exports: [
+        ['MBX_EAGER_INCREMENTAL', '0'],
+        ['MBX_SHARED_INCREMENTAL', '0'],
+        ['MBX_CACHE_LINKS', '0']
+      ],
+      skipped: 'the incremental input is false'
+    })
+  })
+
+  it('keeps incremental variables the job set when the incremental input is false', () => {
+    expect(incrementalOffExports({MBX_EAGER_INCREMENTAL: '1'})).toEqual([
+      ['MBX_SHARED_INCREMENTAL', '0']
+    ])
+    expect(
+      incrementalOffExports({MBX_EAGER_INCREMENTAL: '0', MBX_SHARED_INCREMENTAL: '0'})
+    ).toEqual([])
+    const settings = targetModeSettings(tool, 'auto', 'linux', {MBX_CACHE_DIR: '/elsewhere'}, false)
+    expect(settings.cacheDirectory).toBeUndefined()
+    expect(settings.exports.map(([name]) => name)).not.toContain('MBX_CACHE_DIR')
   })
 })
 

@@ -37,6 +37,9 @@ inputs:
   clean-target-before-export:
     description: Remove this workspace's managed Cargo target before exporting an isolated objects cache; enable only after all target consumers finish
     default: "false"
+  save-when:
+    description: When a run the save policy allows writes a new GitHub cache entry; "every-run" keys entries on the commit, so each allowed run saves one, and "dependencies-change" keys them on a digest of Cargo.lock, the workspace's Cargo.toml files, .cargo/config, rust-toolchain, .mbx.toml and the build's RUST*, CARGO_* and C compiler variables, so a run saves only when that digest has no entry yet; has no effect with cache-key
+    default: every-run
   save-on-workflow-dispatch:
     description: Save the GitHub cache after a successful workflow_dispatch run; enable only in trusted workflows
     default: "false"
@@ -52,6 +55,9 @@ inputs:
   working-directory:
     description: Cargo workspace directory, relative to the job's working directory; the "target" payload caches its target tree and prunes it against that workspace
     default: .
+  incremental:
+    description: Keep rustc's incremental state for workspace crates; with the "target" payload it is carried in a cache entry of its own; set to "false" to compile workspace crates without it and save no such entry, which also turns link caching off in that payload
+    default: "true"
   cache-links:
     description: Cache native links; "auto" enables this on Linux; the "target" payload keeps it off when the job sets MBX_CACHE_DIR or MBX_EAGER_INCREMENTAL
     default: auto

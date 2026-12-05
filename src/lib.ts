@@ -3,6 +3,7 @@ import path from 'node:path'
 
 export type Backend = 'local' | 'github' | 'remote'
 export type GithubCacheMode = 'objects' | 'target'
+export type SaveWhen = 'every-run' | 'dependencies-change'
 export type BundleForm = 'tar' | 'directory'
 
 export function validateCleanTargetBeforeExport(
@@ -244,6 +245,15 @@ export function parseGithubCacheMode(value: string): GithubCacheMode {
   )
 }
 
+export function parseSaveWhen(value: string): SaveWhen {
+  const trimmed = value.trim()
+  if (trimmed === '' || trimmed === 'every-run') return 'every-run'
+  if (trimmed === 'dependencies-change') return trimmed
+  throw new Error(
+    `save-when must be "every-run" or "dependencies-change", got ${JSON.stringify(value)}`
+  )
+}
+
 export function cacheLinksValue(value: string, platform: NodeJS.Platform): string | undefined {
   if (value === 'auto') return platform === 'linux' ? '1' : undefined
   if (value === 'true') return '1'
@@ -277,6 +287,18 @@ export interface TargetModeSettings {
 }
 
 /**
+ * What `incremental: false` exports: workspace crates keep no incremental
+ * state. mbx turns shared incremental state on by itself in CI, which also
+ * turns on eager incremental compilation, so both are turned off. A value the
+ * job already set for either is kept.
+ */
+export function incrementalOffExports(env: NodeJS.ProcessEnv): [string, string][] {
+  return ['MBX_EAGER_INCREMENTAL', 'MBX_SHARED_INCREMENTAL']
+    .filter(name => env[name] === undefined)
+    .map(name => [name, '0'])
+}
+
+/**
  * The variables the `target` payload exports beyond the remote and view
  * settings.
  *
@@ -290,14 +312,24 @@ export interface TargetModeSettings {
  * incremental compilation itself keeps that choice, and the payload then
  * keeps link caching off as it always has, since nothing of it would be
  * saved.
+ *
+ * With the `incremental` input off, the workspace crates keep no incremental
+ * state at all: mbx would otherwise turn it on by itself in CI, through
+ * shared incremental state, and write it into a cache directory the entry
+ * does not save. A value the caller set for either variable is kept.
  */
 export function targetModeSettings(
   toolDirectory: string,
   cacheLinksInput: string,
   platform: NodeJS.Platform,
-  env: NodeJS.ProcessEnv
+  env: NodeJS.ProcessEnv,
+  incremental = true
 ): TargetModeSettings {
   const exports: [string, string][] = []
+  if (!incremental) {
+    exports.push(...incrementalOffExports(env), ['MBX_CACHE_LINKS', '0'])
+    return {exports, skipped: 'the incremental input is false'}
+  }
   const owned = ['MBX_CACHE_DIR', 'MBX_EAGER_INCREMENTAL'].filter(name => env[name] !== undefined)
   if (owned.length > 0) {
     exports.push(['MBX_CACHE_LINKS', '0'])
@@ -561,14 +593,20 @@ export function toolchainSegment(rustcIdentity: string | null): string {
  * request can save many times against one commit, and GitHub's immutable cache
  * would otherwise keep only the first entry and drop what later runs learned
  * after restoring it.
+ *
+ * With `save-when: dependencies-change` the key ends in the dependency digest
+ * instead, for every run: a run whose digest has an entry restores it as an
+ * exact hit and saves nothing, which is the point.
  */
 export function cacheRevision(
   eventName: string,
   sha: string,
   save: boolean,
   runId: number,
-  runAttempt: number
+  runAttempt: number,
+  dependencySegment?: string
 ): string {
+  if (dependencySegment) return dependencySegment
   return save && eventName !== 'push' ? `${sha}-run-${runId}-${runAttempt}` : sha
 }
 
