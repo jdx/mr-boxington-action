@@ -1,6 +1,13 @@
 # Changelog
 
 ---
+## [1.8.2](https://github.com/jdx/mr-boxington-action/compare/v1.8.1..v1.8.2) - 2026-12-05
+
+### 🐛 Bug Fixes
+
+- **(cache)** stop replaced crate builds accumulating in the target cache entry (#130) by [@jdx](https://github.com/jdx) in [#130](https://github.com/jdx/mr-boxington-action/pull/130)
+
+---
 ## [1.8.1](https://github.com/jdx/mr-boxington-action/compare/v1.8.0..v1.8.1) - 2026-12-04
 
 ### 🐛 Bug Fixes
