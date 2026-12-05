@@ -1,0 +1,99 @@
+import {mkdirSync, mkdtempSync, writeFileSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import path from 'node:path'
+import {describe, expect, it} from 'vitest'
+import {dependencyEnvironmentName, dependencyKey} from '../src/dependency-key.js'
+import {runGit} from '../src/source-times.js'
+
+function write(root: string, file: string, content: string): void {
+  mkdirSync(path.dirname(path.join(root, file)), {recursive: true})
+  writeFileSync(path.join(root, file), content)
+}
+
+function workspace(): string {
+  const root = mkdtempSync(path.join(tmpdir(), 'mbx-dependency-key-'))
+  write(root, 'Cargo.toml', '[workspace]\nmembers = ["crates/*"]\n')
+  write(root, 'Cargo.lock', 'version = 4\n')
+  write(root, 'crates/app/Cargo.toml', '[package]\nname = "app"\n')
+  write(root, 'crates/app/src/main.rs', 'fn main() {}\n')
+  runGit(['-C', root, 'init', '-q'])
+  runGit(['-C', root, 'add', '.'])
+  return root
+}
+
+const key = (root: string, env: NodeJS.ProcessEnv = {}) =>
+  dependencyKey({cargoWorkspace: root, env, git: runGit})
+
+describe('dependency key', () => {
+  it('covers the lock file, every tracked manifest and the root configuration', () => {
+    const root = workspace()
+    write(root, '.cargo/config.toml', '[build]\n')
+    const result = key(root)
+    expect(result.segment).toMatch(/^deps-[0-9a-f]{16}$/)
+    expect(result.files).toEqual([
+      '.cargo/config.toml',
+      'Cargo.lock',
+      'Cargo.toml',
+      'crates/app/Cargo.toml'
+    ])
+    expect(result.manifestsUnlisted).toBeUndefined()
+  })
+
+  it('stays the same when only sources change', () => {
+    const root = workspace()
+    const before = key(root).segment
+    write(root, 'crates/app/src/main.rs', 'fn main() { println!("changed") }\n')
+    write(root, 'README.md', 'docs\n')
+    expect(key(root).segment).toBe(before)
+  })
+
+  it.each([
+    ['Cargo.lock', 'version = 4\n# a new dependency\n'],
+    ['crates/app/Cargo.toml', '[package]\nname = "app"\n[features]\nx = []\n'],
+    ['rust-toolchain.toml', '[toolchain]\nchannel = "1.91"\n'],
+    ['.mbx.toml', 'eager_incremental = false\n']
+  ])('changes when %s changes', (file, content) => {
+    const root = workspace()
+    const before = key(root).segment
+    write(root, file, content)
+    expect(key(root).segment).not.toBe(before)
+  })
+
+  it('follows the build environment, not unrelated variables', () => {
+    const root = workspace()
+    const base = key(root, {HOME: '/a'}).segment
+    expect(key(root, {HOME: '/b', MBX_CACHE_DIR: '/x', CARGO_TERM_COLOR: 'always'}).segment).toBe(
+      base
+    )
+    expect(key(root, {RUSTFLAGS: '-Dwarnings'}).segment).not.toBe(base)
+    expect(key(root, {CARGO_PROFILE_DEV_DEBUG: '0'}).segment).not.toBe(base)
+  })
+
+  it('falls back to the root files when git cannot list manifests', () => {
+    const root = workspace()
+    const result = dependencyKey({
+      cargoWorkspace: root,
+      env: {},
+      git: () => {
+        throw new Error('not a git repository')
+      }
+    })
+    expect(result.files).toEqual(['Cargo.lock', 'Cargo.toml'])
+    expect(result.manifestsUnlisted).toBe('not a git repository')
+  })
+
+  it.each([
+    ['RUSTFLAGS', true],
+    ['RUSTC_WRAPPER', true],
+    ['CARGO_PROFILE_RELEASE_LTO', true],
+    ['CC', true],
+    ['CFLAGS_x86_64_unknown_linux_gnu', true],
+    ['CARGO_TERM_COLOR', false],
+    ['CARGO_REGISTRIES_CRATES_IO_TOKEN', false],
+    ['MBX_CACHE_DIR', false],
+    ['CCACHE_DIR', false],
+    ['HOME', false]
+  ])('treats %s as build environment: %s', (name, expected) => {
+    expect(dependencyEnvironmentName(name)).toBe(expected)
+  })
+})

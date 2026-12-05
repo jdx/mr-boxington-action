@@ -76,6 +76,21 @@ Each of these variables is left as it is when the job already sets it. Setting
 `MBX_CACHE_DIR` or `MBX_EAGER_INCREMENTAL` yourself turns off carrying
 incremental state, and link caching then stays off in this mode.
 
+To leave incremental state out altogether, set `incremental: false`:
+
+```yaml
+- uses: jdx/mr-boxington-action@v1
+  with:
+    incremental: false
+```
+
+Workspace crates then compile without incremental state, the action saves no
+`-incremental` entry, and link caching stays off in this mode. mbx keeps
+incremental state by itself in CI, so the action sets `MBX_EAGER_INCREMENTAL=0`
+and `MBX_SHARED_INCREMENTAL=0` unless the job set them. Entries get smaller, and
+a job that compiles a workspace crate compiles it from scratch. The input
+applies to every backend.
+
 The post step removes final products and unrelated Cargo state
 before saving, while retaining fingerprints, dependencies, build-script state,
 and the registry. Full mbx executables used by build-script shims, including
@@ -228,6 +243,7 @@ against its own `cargo metadata`:
 
 `cache-key` and newline-separated `restore-keys` are available when the default
 `${platform}-${architecture}-mbx-${generation}-${toolchain}-${commit}` layout
+(`${commit}` is the dependency digest with `save-when: dependencies-change`)
 is not enough. Use `cache-key-suffix` to give parallel jobs distinct primary
 keys while keeping the generated restore prefixes shared:
 
@@ -243,6 +259,37 @@ It accepts ASCII letters, numbers, periods, underscores, or hyphens, and the
 final generated key must be at most 512 characters. `cache-key-suffix` cannot be
 combined with `cache-key`; use `cache-key` alone when supplying the complete
 primary key yourself.
+
+### Saving only when dependencies change
+
+By default every push to the default branch saves a new entry, because the
+generated key ends in the commit. A repository that builds on several
+operating systems can fill its 10 GB of cache storage this way, and GitHub then
+evicts its other caches. With `save-when: dependencies-change` the key ends in
+a digest of what decides the dependency builds instead:
+
+```yaml
+- uses: jdx/mr-boxington-action@v1
+  with:
+    save-when: dependencies-change
+```
+
+The digest covers `Cargo.lock`, every `Cargo.toml` git tracks in the workspace,
+`.cargo/config` or `.cargo/config.toml`, `rust-toolchain` or
+`rust-toolchain.toml` and `.mbx.toml` at the workspace root, and the job's
+`RUST*`, `CARGO_*` and C compiler variables (`CC`, `CFLAGS` and the like) as
+they are when the action runs. The toolchain is already part of the key. A run
+whose digest already has an entry restores it as an exact hit and saves
+nothing, so the default branch saves a new entry only when one of those
+changes, as Swatinem/rust-cache does.
+
+The saved `target` tree then holds the workspace crates as they were when the
+dependencies last changed. Jobs still restore it, and Cargo rebuilds the
+workspace crates that changed since, which grows over time until the next
+dependency change saves a fresh entry. Change `cache-generation` to save a
+fresh one sooner. Saving pull requests and dispatches use the same digest, so
+they also save only when their digest has no entry. The input has no effect
+with `cache-key`.
 
 ### Saving beyond the default branch
 
@@ -369,11 +416,13 @@ aliases for `remote-url` and `remote-mode`.
 | `github-cache-mode`         | `target`              | GitHub payload: warm Cargo `target` tree or portable mbx `objects`             |
 | `isolate-objects-cache`     | `false`               | Put GitHub `objects` mode in a private `RUNNER_TEMP` store and save its bundle |
 | `clean-target-before-export` | `false`               | Remove the completed workspace target before exporting an isolated objects cache |
+| `save-when`                 | `every-run`           | `dependencies-change` keys entries on a dependency digest, so they save less often |
 | `save-on-workflow-dispatch` | `false`               | Save after a successful trusted `workflow_dispatch` run                        |
 | `save-on-pull-request`      | `false`               | Save after a successful same-repository pull request, scoped to it             |
 | `save-on-protected-branch`  | `false`               | Save after a successful push to a protected non-default branch                 |
 | `toolchain`                 |                       | Toolchain the build names, such as `1.91` or `+1.91`; the cache key follows it |
 | `working-directory`         | `.`                   | Cargo workspace whose `target/` the `target` payload caches                    |
+| `incremental`               | `true`                | Keep rustc's incremental state for workspace crates                            |
 | `cache-links`               | `auto`                | Cache native links; automatically enabled on Linux                             |
 | `compiler-warm`             | `true`                | Linux only: read the Rust toolchain into memory while the cache restores       |
 | `raise-dirty-page-limits`   | `true`                | GitHub-hosted Linux only: let writes outpace the disk while the job runs       |
