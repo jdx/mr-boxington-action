@@ -1465,8 +1465,13 @@ async function saveIncrementalAfterHit(key: string, mbxCache: string): Promise<v
   const directory = incrementalDirectory(mbxCache)
   if (!revision || !directoryHasEntries(directory)) return
   // The exact entry carries the state itself, as an earlier version saved
-  // it, or the state's own key would be too long: a job restoring that entry
-  // reads no entry of the state's own, and this one is not saved again.
+  // it, or the state's own key would be too long. Then the state is not
+  // saved, whether or not this job changed it: GitHub never replaces an
+  // entry, so the exact one keeps the state it was saved with, and a job
+  // restoring it finds that state inside and never looks for an entry of the
+  // state's own. Only a new large entry, after the dependencies change,
+  // carries newer state; until then such a job redoes the same incremental
+  // work, as every exact hit did before the state had an entry of its own.
   if (core.getState(INCREMENTAL_RESTORE_STATE) === 'carried' || !hasIncrementalEntry(key, revision)) {
     core.info('The exact cache carries the incremental state; not saving it on its own')
     return
