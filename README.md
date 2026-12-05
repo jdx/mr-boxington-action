@@ -84,6 +84,27 @@ installed mbx after restore; tiny launchers and Cargo freshness timestamps
 remain intact. When `version` pins an exact release, the archive also carries
 one mbx executable so later warm jobs avoid a separate release download.
 
+Cargo builds a crate into a new directory whenever its version, its features
+or one of its dependencies changes, and leaves the directory it built before.
+The post step keeps artifacts by package name, so those older build units
+stay in the entry after a dependency update. mbx 2.0 and later removes them
+from a target directory by itself, judging each unit by when a build last
+read it, and a cache restore resets exactly that: every extracted file looks
+read a moment ago. So the entry records each unit's last use in
+`target/.mbx-unit-use.json`. In a job that restored the cache, the post step
+gives the units the job's builds did not use that recorded time back, and
+then lets the `mbx gc` it already runs judge the target directory. mbx
+removes a unit once a newer build of the same crate has replaced it and no
+job has used it for about eight days, an older build of an executable after
+about two days, and any unit no job has used for a month
+(`MBX_TARGET_MAX_AGE`, `MBX_TARGET_MAX_EXECUTABLE_BUILDS`). The log line `This
+job did not use N of the M build units in the target directory` says how many
+are waiting. This happens on Linux runners, after the post step has checked
+that reading a restored file moves its access time. On macOS and Windows
+runners, where that check fails, and with an mbx older than 2.0, the entry is
+saved as before, and so is a target directory that already held files when
+the job started.
+
 On Linux the archive is compressed on every processor the runner has, where
 `zstdmt` alone starts one worker per physical core; the archive it writes is
 the same. The step's last line says how long it spent listing Cargo's

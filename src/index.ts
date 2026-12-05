@@ -130,6 +130,7 @@ import {
 } from './objects-cache.js'
 import {
   CARGO_METADATA_ARGS,
+  MBX_TARGET_RECORDS,
   dehydrateMbxShimBinaries,
   hasReusableCargoTarget,
   hydrateMbxShimBinaries,
@@ -143,6 +144,16 @@ import {
   type GitDownloads,
   type RegistryDownloads
 } from './target-cache.js'
+import {
+  describeSettledUnitUse,
+  readUnitUse,
+  recordUnitUse,
+  removeUnitUse,
+  settleUnitUse,
+  tracksUnitUse,
+  writeUnitUse,
+  type UnitUse
+} from './unit-use.js'
 
 const POST_STATE = 'mbx-post'
 const CACHE_KEY_STATE = 'mbx-cache-key'
@@ -160,6 +171,8 @@ const COMPILER_PAGES_PREFIX_STATE = 'mbx-compiler-pages-prefix'
 const COMPILER_PAGES_HASH_STATE = 'mbx-compiler-pages-hash'
 const COMPILER_WARM_RESULT_STATE = 'mbx-compiler-warm-result'
 const TARGET_MBX_CACHE_STATE = 'mbx-target-mbx-cache'
+/** When the main step finished restoring the target directory, in milliseconds. */
+const TARGET_RESTORED_AT_STATE = 'mbx-target-restored-at'
 const SOURCE_TIMES_STATE = 'mbx-source-times'
 /** The saved times whose generated files the main step put back and kept. */
 const CARRIED_STATE = 'mbx-carried-files'
@@ -882,6 +895,12 @@ async function main(): Promise<void> {
   core.saveState(CACHE_PATHS_STATE, JSON.stringify(cachePaths))
   core.saveState(CARGO_WORKSPACE_STATE, cargoWorkspace)
   core.saveState(TARGET_MBX_CACHE_STATE, targetSettings?.cacheDirectory ?? '')
+  // Last of all: everything this step read in the restored target directory
+  // was read before this moment, so only the job's builds read it after.
+  // Not for a directory that was already here, whose access times are its own.
+  if (githubCacheMode === 'target' && restoredKey && !targetHadEntries) {
+    core.saveState(TARGET_RESTORED_AT_STATE, String(Date.now()))
+  }
   core.saveState(CACHE_KEY_STATE, primaryKey)
   core.saveState(CACHE_HIT_STATE, hit ? 'true' : 'false')
   core.saveState(CLEAN_TARGET_BEFORE_EXPORT_STATE, cleanTargetBeforeExport ? 'true' : 'false')
@@ -989,6 +1008,72 @@ async function withoutMetadataDownloads(
         core.warning(`Could not remove what cargo metadata downloaded: ${String(error)}`)
       }
     }
+  }
+}
+
+interface UnitUseAtSave {
+  /** The last uses the restored entry carried. */
+  recorded: UnitUse
+  /**
+   * Whether this save judges the units by their last use: on Linux, where a
+   * build's read of a restored file moves its access time.
+   */
+  tracked: boolean
+  /**
+   * When the main step finished restoring the target directory, in
+   * milliseconds; undefined when the job restored nothing into it or it
+   * already held files, and its units are then not collected.
+   */
+  restoredAt?: number
+}
+
+/**
+ * Read what the restored entry says about when its build units were last
+ * used, before the pruning removes the file. Never throws.
+ */
+function beginUnitUse(targetDirectory: string): UnitUseAtSave {
+  try {
+    const restoredAt = Number(core.getState(TARGET_RESTORED_AT_STATE))
+    const tracked = tracksUnitUse(process.platform, targetDirectory)
+    return {
+      recorded: readUnitUse(targetDirectory),
+      tracked,
+      restoredAt: tracked && restoredAt > 0 ? restoredAt : undefined
+    }
+  } catch (error) {
+    core.debug(`Could not read the build units' last use: ${String(error)}`)
+    return {recorded: new Map(), tracked: false}
+  }
+}
+
+/**
+ * In a job that restored the target directory, give the units its builds did
+ * not use the last use the entry carried, so that `mbx gc` sees how long each
+ * has gone unused instead of the time of the restore. A failure only keeps
+ * units longer.
+ */
+function settleRestoredUnitUse(targetDirectory: string, unitUse: UnitUseAtSave): void {
+  const {restoredAt} = unitUse
+  if (restoredAt === undefined) return
+  try {
+    const settled = settleUnitUse({targetDirectory, recorded: unitUse.recorded, restoredAt})
+    if (settled.units > 0) core.info(describeSettledUnitUse(settled))
+  } catch (error) {
+    core.warning(`Could not tell which build units this job used: ${String(error)}`)
+  }
+}
+
+/**
+ * Record each remaining unit's last use for the job that restores this entry.
+ * Where last uses are not tracked there is nothing true to say, and an entry
+ * without the file starts its units from the next restore.
+ */
+function finishUnitUse(targetDirectory: string, unitUse: UnitUseAtSave): void {
+  try {
+    if (unitUse.tracked) writeUnitUse(targetDirectory, recordUnitUse(targetDirectory))
+    else removeUnitUse(targetDirectory)
+  } catch (error) {
+    core.warning(`Could not record when the build units were last used: ${String(error)}`)
   }
 }
 
@@ -1117,14 +1202,30 @@ async function post(): Promise<void> {
       }
     })
     const listed = Date.now()
-    await pruneCargoTargetCache(targetDirectory, cargoHome, metadata)
-    const dehydrated = await dehydrateMbxShimBinaries(targetDirectory)
-    if (dehydrated > 0) core.info(`Omitted ${dehydrated} mbx build-script shim binaries`)
+    // Before pruning, which removes every file at the target root.
+    const unitUse = beginUnitUse(targetDirectory)
+    // Before `mbx gc`, which judges each unit by when a build last used it.
+    settleRestoredUnitUse(targetDirectory, unitUse)
+    // The collection comes before the pruning: mbx takes Cargo's lock on a
+    // profile before it removes a unit from it, and the pruning removes the
+    // lock file with the rest of what Cargo left beside `build`. mbx finds
+    // the target directory through the record a build left of it, which stays
+    // for the collection only in a job that restored the directory and can
+    // trust its units' last uses; without it the collection leaves the target
+    // directory alone, as it always did.
     const mbxCache = core.getState(TARGET_MBX_CACHE_STATE)
     if (mbxCache) {
       const toolDirectory = targetToolDirectory(process.env, homedir())
       await prepareCarriedIncrementalState({
-        reduce: () => reduceMbxCacheToIncremental(mbxCache, toolDirectory),
+        reduce: pass =>
+          reduceMbxCacheToIncremental(
+            mbxCache,
+            toolDirectory,
+            process.platform,
+            pass === 'before-collection' && unitUse.restoredAt !== undefined
+              ? [MBX_TARGET_RECORDS]
+              : []
+          ),
         collect: async () => {
           if (!mbx) throw new Error('the action recorded no mbx executable')
           const env = carriedStateCollectionEnv(process.env, mbxCache)
@@ -1134,6 +1235,12 @@ async function post(): Promise<void> {
       })
       core.info(`Kept only mbx incremental state from ${mbxCache}`)
     }
+    await pruneCargoTargetCache(targetDirectory, cargoHome, metadata)
+    const dehydrated = await dehydrateMbxShimBinaries(targetDirectory)
+    if (dehydrated > 0) core.info(`Omitted ${dehydrated} mbx build-script shim binaries`)
+    // After the collection and the pruning, for the units they left, and
+    // before anything below reads the target directory.
+    finishUnitUse(targetDirectory, unitUse)
     // After pruning, which removes every file at the target root, including a
     // manifest restored with the cache.
     // What the main step put back and kept, which may be carried again.
