@@ -153,7 +153,8 @@ describe('target cache pruning', () => {
     const rebuilt = build()
     expect(rebuilt.status).toBe(0)
     expect(rebuilt.stderr).not.toMatch(/Compiling (extra|app) /)
-  })
+    // Two real Cargo builds: vitest's 5 s default is too short on a busy runner.
+  }, 60_000)
 
   it('distinguishes an empty target from reusable Cargo state', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'mbx-empty-target-'))
