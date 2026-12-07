@@ -16,7 +16,7 @@
  * restore or import, or anything in the post step, only warns, and the build
  * goes on from whatever is in the store.
  */
-import {existsSync, lstatSync, statSync} from 'node:fs'
+import {existsSync, lstatSync, readdirSync, statSync} from 'node:fs'
 import path from 'node:path'
 
 /** What `isMountedVolume` needs to know about a directory and the home directory. */
@@ -200,4 +200,47 @@ export function fallbackKeyScope(toolchain: string, job: string | undefined): st
     .replace(/^-+|-+$/g, '')
     .slice(0, 64)
   return name ? `${toolchain}-job-${name}` : toolchain
+}
+
+/** What a look inside mbx's cache directory found. */
+export type StoreContents = 'empty' | 'occupied' | 'unreadable'
+
+/** Directories visited before a tree without a single file is called occupied. */
+const STORE_WALK_LIMIT = 2048
+
+/**
+ * Whether mbx's cache directory holds anything a build could use.
+ *
+ * A file anywhere below it counts; directories alone do not. A new ext4
+ * volume carries `lost+found`, and a job that failed before its build leaves
+ * the directories this action and mbx make, and neither is a store to build
+ * from. A directory that cannot be read is `unreadable`, which the caller
+ * leaves alone: nothing shows that it is empty. A missing directory is empty.
+ *
+ * The walk stops at the first file, so a warm store costs one or two reads,
+ * and a tree of more than `limit` directories without a file is called
+ * occupied rather than walked to the end.
+ */
+export function storeContents(directory: string, limit = STORE_WALK_LIMIT): StoreContents {
+  const pending = [directory]
+  let visited = 0
+  while (pending.length > 0) {
+    const current = pending.pop() as string
+    if (++visited > limit) return 'occupied'
+    let entries
+    try {
+      entries = readdirSync(current, {withFileTypes: true})
+    } catch (error) {
+      // Gone since it was listed, or never there: nothing to count.
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue
+      return 'unreadable'
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) return 'occupied'
+      // The filesystem's own directory, readable only by root.
+      if (current === directory && entry.name === 'lost+found') continue
+      pending.push(path.join(current, entry.name))
+    }
+  }
+  return 'empty'
 }

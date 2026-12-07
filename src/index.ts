@@ -148,6 +148,7 @@ import {
   fallbackKeyScope,
   isMountedVolume,
   mbxCacheRoot,
+  storeContents,
   volumeFacts,
   volumeFallbackDecision,
   type VolumeFacts,
@@ -251,18 +252,18 @@ function decideVolumeFallback(store: string): VolumeFallbackDecision {
   } catch (error) {
     core.debug(`Could not tell whether ${store} is on a mounted volume: ${String(error)}`)
   }
-  const hadEntries = directoryHasEntries(store)
+  const contents = storeContents(store)
   const runtimeAvailable = hasGithubCacheRuntime()
   const decision = volumeFallbackDecision({
     enabled,
     mountedVolume: facts ? isMountedVolume(facts) : false,
-    storeEmpty: !hadEntries,
+    storeEmpty: contents === 'empty',
     runtimeAvailable
   })
   core.debug(
     `empty-volume-fallback: store ${store}, checked ${facts?.checked ?? 'unknown'}, ` +
       `device ${String(facts?.device ?? 'unknown')}, home device ${String(facts?.homeDevice ?? 'unknown')}, ` +
-      `store is a symlink ${facts?.storeIsSymlink ?? 'unknown'}, had entries ${hadEntries}, ` +
+      `store is a symlink ${facts?.storeIsSymlink ?? 'unknown'}, contents ${contents}, ` +
       `cache runtime ${runtimeAvailable ? 'found' : 'missing'}, decision ${decision}`
   )
   return decision

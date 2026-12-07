@@ -265,11 +265,16 @@ function clean() {
   const repository = process.env.GITHUB_REPOSITORY
   const key = process.env.PRIMARY_KEY ?? ''
   const generation = process.env.GENERATION ?? ''
-  if (!repository || !/^selective-ci-\d+$/.test(generation) || !key.includes(`-${generation}-`)) {
+  if (!repository || !/^(selective|volume)-ci-\d+$/.test(generation) || !key.includes(`-${generation}-`)) {
     console.log(`::warning::not deleting anything: ${key || '(no key)'} is not a key of ${generation || '(no generation)'}`)
     return
   }
-  const listed = gh(['cache', 'list', '--repo', repository, '--key', key, '--limit', '100', '--json', 'id,key'])
+  // The volume fallback's jobs each save under a key of their own, so their
+  // entries are listed by the run's generation instead of by one job's key.
+  const listedKey = generation.startsWith('volume-')
+    ? key.slice(0, key.indexOf(`-${generation}-`) + generation.length + 2)
+    : key
+  const listed = gh(['cache', 'list', '--repo', repository, '--key', listedKey, '--limit', '100', '--json', 'id,key'])
   if (!listed.ok) {
     console.log(`::warning::could not list this run's cache entries: ${listed.output}`)
     return

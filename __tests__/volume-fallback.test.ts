@@ -1,4 +1,4 @@
-import {mkdtemp, mkdir, realpath, rm, symlink} from 'node:fs/promises'
+import {chmod, mkdtemp, mkdir, realpath, rm, symlink, writeFile} from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import {afterEach, describe, expect, it} from 'vitest'
@@ -9,6 +9,7 @@ import {
   fallbackKeyScope,
   isMountedVolume,
   mbxCacheRoot,
+  storeContents,
   volumeFacts,
   volumeFallbackDecision,
   type VolumeProbe
@@ -200,5 +201,62 @@ describe('empty volume fallback key scope', () => {
   it('keeps a job name to characters a cache key accepts, and bounded', () => {
     expect(fallbackKeyScope('norust', 'unit tests, linux')).toBe('norust-job-unit-tests-linux')
     expect(fallbackKeyScope('norust', 'a'.repeat(200))).toBe(`norust-job-${'a'.repeat(64)}`)
+  })
+})
+
+describe('store contents', () => {
+  async function volume(): Promise<string> {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'mbx-store-contents-'))
+    temporaryRoots.push(root)
+    return root
+  }
+
+  it('calls a missing or bare directory empty', async () => {
+    const root = await volume()
+    expect(storeContents(path.join(root, 'absent'))).toBe('empty')
+    expect(storeContents(root)).toBe('empty')
+  })
+
+  it('does not count directories alone, such as lost+found or a failed job\'s skeleton', async () => {
+    const root = await volume()
+    await mkdir(path.join(root, 'lost+found'))
+    await chmod(path.join(root, 'lost+found'), 0o000)
+    await mkdir(path.join(root, 'actions', 'cas', 'v1'), {recursive: true})
+    try {
+      expect(storeContents(root)).toBe('empty')
+    } finally {
+      await chmod(path.join(root, 'lost+found'), 0o700)
+    }
+  })
+
+  it('counts a file at any depth, and a link', async () => {
+    const root = await volume()
+    await mkdir(path.join(root, 'actions', 'cas', 'v1'), {recursive: true})
+    await writeFile(path.join(root, 'actions', 'cas', 'v1', 'object'), 'x')
+    expect(storeContents(root)).toBe('occupied')
+    const linked = await volume()
+    await symlink(root, path.join(linked, 'link'))
+    expect(storeContents(linked)).toBe('occupied')
+  })
+
+  it('does not call a directory it cannot read empty', async () => {
+    // Root reads any directory, so there is nothing to see as root.
+    if (process.getuid?.() === 0 || process.platform === 'win32') return
+    const root = await volume()
+    await mkdir(path.join(root, 'actions'))
+    await writeFile(path.join(root, 'actions', 'object'), 'x')
+    await chmod(path.join(root, 'actions'), 0o000)
+    try {
+      expect(storeContents(root)).toBe('unreadable')
+    } finally {
+      await chmod(path.join(root, 'actions'), 0o700)
+    }
+  })
+
+  it('gives up on a deep tree without files instead of walking all of it', async () => {
+    const root = await volume()
+    await mkdir(path.join(root, 'a', 'b', 'c', 'd'), {recursive: true})
+    expect(storeContents(root, 3)).toBe('occupied')
+    expect(storeContents(root, 5)).toBe('empty')
   })
 })

@@ -244,6 +244,8 @@ jobs:
   volume-fallback-save:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      primary-key: ${{ steps.mbx.outputs.cache-primary-key }}
     # Both jobs key the entry on the same compiler, as in `selective-save`.
     env:
       RUSTUP_TOOLCHAIN: "1.100.1"
@@ -336,7 +338,29 @@ jobs:
           MBX_STATS_REPORT="$RUNNER_TEMP/mbx-stats.json" mbx build --locked --manifest-path .github/e2e/fixture/Cargo.toml
           node -e "const s = require(process.env.RUNNER_TEMP + '/mbx-stats.json'); if (!(s.hits > 0) || s.misses !== 0) { console.error('expected every compilation from the restored objects, got ' + JSON.stringify({hits: s.hits, misses: s.misses})); process.exit(1) }"
 
-  # A volume that already holds anything is left to the local backend as it
+  # The fallback jobs save in their post steps, so the run's entries are
+  # deleted by a job of its own, whether or not the restoring job passed.
+  volume-fallback-clean:
+    needs: [volume-fallback-save, volume-fallback-restore]
+    if: ${{ !cancelled() && needs.volume-fallback-save.result == 'success' }}
+    permissions:
+      contents: read
+      # Deletes the entries the fallback jobs wrote for this run.
+      actions: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Delete this run's cache entries
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRIMARY_KEY: ${{ needs.volume-fallback-save.outputs.primary-key }}
+          GENERATION: volume-ci-${{ github.run_id }}
+        run: node .github/e2e/selective-restore.mjs clean
+
+  # A volume that already holds a file is left to the local backend as it
   # always was: no GitHub Actions cache, and no save.
   volume-warm:
     runs-on: ubuntu-latest

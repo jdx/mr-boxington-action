@@ -45,7 +45,9 @@ This happens only when all of these hold as the action starts:
   filesystem from the home directory, or is itself a symbolic link. When the
   directory does not exist yet, the filesystem of its nearest existing parent
   is checked instead.
-- That directory is absent or holds nothing at all.
+- That directory is absent or holds no file. Directories alone do not count:
+  a new filesystem's `lost+found`, or what a job that failed before its build
+  left behind. A directory the step cannot read is left alone.
 - The step can reach the GitHub Actions cache. When it cannot, the action logs
   one line saying so and behaves as plain `local`.
 
@@ -64,8 +66,9 @@ setting is changed.
 
 The entry's key follows the GitHub backend's scheme (`cache-key`,
 `cache-key-suffix`, `restore-keys`, `cache-generation` and `toolchain` apply),
-with three differences. The generation carries `-volume`, so these entries
-never mix with those of a `backend: github` job. The key names the job (its ID
+with three differences. A generated key's generation carries `-volume`, so
+these entries never mix with those of a `backend: github` job; a `cache-key`
+is used as it is written, so do not give one job of each kind the same one. The key names the job (its ID
 in the workflow, after the toolchain), so a build job and a test job each save
 their own entry; a job with no entry of its own restores the newest one another
 job saved with the same compiler. And without `cache-key` the key ends in a
@@ -84,7 +87,7 @@ restore or `mbx cache import`, or a failure in the post step's export, save or
 cleanup, is a warning too, and the build goes on from whatever is in the
 store.
 
-A job whose volume already holds anything never touches the GitHub Actions
+A job whose volume already holds a file never touches the GitHub Actions
 cache. To leave an empty volume empty, set `empty-volume-fallback: false`.
 
 Three limits follow from this:
