@@ -64,13 +64,18 @@ setting is changed.
 
 The entry's key follows the GitHub backend's scheme (`cache-key`,
 `cache-key-suffix`, `restore-keys`, `cache-generation` and `toolchain` apply),
-with two differences: the generation carries `-volume`, so these entries never
-mix with those of a `backend: github` job, and without `cache-key` the key ends
-in a digest of the workspace's Cargo manifests, lock file, Cargo and toolchain
+with three differences. The generation carries `-volume`, so these entries
+never mix with those of a `backend: github` job. The key names the job (its ID
+in the workflow, after the toolchain), so a build job and a test job each save
+their own entry; a job with no entry of its own restores the newest one another
+job saved with the same compiler. And without `cache-key` the key ends in a
+digest of the workspace's Cargo manifests, lock file, Cargo and toolchain
 configuration and build environment instead of the commit. An entry is
-therefore saved once per set of dependencies, and a job that restores it
-exactly saves nothing. Jobs whose keys match share one entry; give jobs that
-build different things a different `cache-key-suffix`. The
+therefore saved once per job and set of dependencies, and a job that restores
+it exactly saves nothing. Matrix legs of one job on the same platform share an
+entry; give legs that build different things a different `cache-key-suffix`.
+When a job builds with a toolchain other than the default, name it in
+`toolchain` so its entry is not offered to jobs on another compiler. The
 `working-directory` input names the workspace the digest is read from.
 
 The fallback never fails a job that plain `local` would pass. A failure
@@ -82,9 +87,9 @@ store.
 A job whose volume already holds anything never touches the GitHub Actions
 cache. To leave an empty volume empty, set `empty-volume-fallback: false`.
 
-Two limits follow from this:
+Three limits follow from this:
 
-- The first entry for a set of dependencies is saved only by a job that itself
+- The first entry for a job and a set of dependencies is saved only by a job that itself
   started on an empty volume and is allowed to save, which by default means a
   push to the default branch. Jobs whose volume is already warm never upload
   anything, so until such a job runs, an empty volume finds nothing to
@@ -93,6 +98,11 @@ Two limits follow from this:
   directory for any other reason, such as a second disk or a tmpfs, gets the
   fallback too whenever that directory starts empty. Set
   `empty-volume-fallback: false` on such runners to keep plain `local`.
+- A volume smaller than mbx's minimum free space (`gc.min_free_size`, 10% of
+  the disk and at least 5 GiB) always counts as short of space, so mbx's
+  automatic cleanup removes what a build just stored and the post step has
+  nothing to export; it warns and saves no entry. Use a larger volume, or set
+  `MBX_GC_MIN_FREE_SIZE` for the job.
 
 ## GitHub Actions cache
 

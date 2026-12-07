@@ -182,3 +182,22 @@ export function describeFallbackFailure(
     `${after}the build continues from whatever is in mbx's store at ${storeDirectory}`
   )
 }
+
+/**
+ * The key segment that keeps each job's fallback entry apart: the toolchain
+ * segment followed by the job's ID from the workflow.
+ *
+ * An entry holds what one job built, and jobs of one workflow build different
+ * things with the same compiler (a build job, a test job), so under one key
+ * the first job to save would keep the others from saving, and every job
+ * would restore that one job's objects. The toolchain comes first so that a
+ * job with no entry of its own can still restore another job's entry for the
+ * same compiler through the toolchain's prefix.
+ */
+export function fallbackKeyScope(toolchain: string, job: string | undefined): string {
+  const name = (job ?? '')
+    .replace(/[^A-Za-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64)
+  return name ? `${toolchain}-job-${name}` : toolchain
+}

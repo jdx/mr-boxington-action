@@ -6,6 +6,7 @@ import {
   describeFallbackFailure,
   describeVolumeFallback,
   fallbackFailureOutcome,
+  fallbackKeyScope,
   isMountedVolume,
   mbxCacheRoot,
   volumeFacts,
@@ -179,5 +180,25 @@ describe('empty volume fallback failures', () => {
     )
     expect(describeFallbackFailure('restore', new Error('x'), store)).toMatch(/could not restore from the GitHub Actions cache/)
     expect(describeFallbackFailure('post', new Error('x'), store)).toMatch(/could not export and save the objects/)
+  })
+})
+
+describe('empty volume fallback key scope', () => {
+  it('names the job after the toolchain so each job saves its own entry', () => {
+    expect(fallbackKeyScope('rust-0123456789ab', 'build')).toBe('rust-0123456789ab-job-build')
+    expect(fallbackKeyScope('rust-0123456789ab', 'ci-other')).toBe('rust-0123456789ab-job-ci-other')
+    // The toolchain's own prefix still matches every job's scope.
+    expect(fallbackKeyScope('rust-0123456789ab', 'build').startsWith('rust-0123456789ab-')).toBe(true)
+  })
+
+  it('keeps the toolchain segment alone when the runner names no job', () => {
+    expect(fallbackKeyScope('rust-0123456789ab', undefined)).toBe('rust-0123456789ab')
+    expect(fallbackKeyScope('norust', '')).toBe('norust')
+    expect(fallbackKeyScope('norust', ' / ')).toBe('norust')
+  })
+
+  it('keeps a job name to characters a cache key accepts, and bounded', () => {
+    expect(fallbackKeyScope('norust', 'unit tests, linux')).toBe('norust-job-unit-tests-linux')
+    expect(fallbackKeyScope('norust', 'a'.repeat(200))).toBe(`norust-job-${'a'.repeat(64)}`)
   })
 })

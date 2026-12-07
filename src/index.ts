@@ -145,6 +145,7 @@ import {
 import {
   describeFallbackFailure,
   describeVolumeFallback,
+  fallbackKeyScope,
   isMountedVolume,
   mbxCacheRoot,
   volumeFacts,
@@ -853,22 +854,32 @@ async function runCacheBackend(setup: CacheBackendSetup): Promise<void> {
     context.runAttempt,
     dependencySegment
   )
+  // An empty volume's fallback entry holds what this job built, so its key
+  // names the job; the GitHub backend's keys are unchanged.
+  const keyScope = volumeFallback ? fallbackKeyScope(toolchain, process.env.GITHUB_JOB) : toolchain
   const primaryKey = primaryCacheKey(
     cacheKeyInput,
     core.getInput('cache-key-suffix'),
-    generatedKey(process.platform, process.arch, generation, toolchain, sha)
+    generatedKey(process.platform, process.arch, generation, keyScope, sha)
   )
   const explicitRestoreKeys = core.getMultilineInput('restore-keys').filter(Boolean)
   const generatedRestoreKeys: string[] = []
   if (explicitRestoreKeys.length === 0) {
     if (save && context.eventName === 'pull_request' && !dependencySegment) {
       generatedRestoreKeys.push(
-        pullRequestRestoreKey(process.platform, process.arch, generation, toolchain, baseSha)
+        pullRequestRestoreKey(process.platform, process.arch, generation, keyScope, baseSha)
       )
     }
     generatedRestoreKeys.push(
-      generatedRestoreKey(process.platform, process.arch, generation, toolchain)
+      generatedRestoreKey(process.platform, process.arch, generation, keyScope)
     )
+    // A fallback job with no entry of its own takes the newest one another
+    // job saved with the same compiler.
+    if (keyScope !== toolchain) {
+      generatedRestoreKeys.push(
+        generatedRestoreKey(process.platform, process.arch, generation, toolchain)
+      )
+    }
   }
   const restoreKeys = effectiveRestoreKeys(explicitRestoreKeys, generatedRestoreKeys)
   const cargoHome = process.env.CARGO_HOME || path.join(homedir(), '.cargo')
@@ -1620,7 +1631,10 @@ async function postCache(): Promise<void> {
     throw new Error(`mbx cache export exited with code ${exportExitCode}`)
   }
   const cacheId = await cache.saveCache([archive], primaryKey)
-  core.info(`Saved mbx cache ${primaryKey} (ID ${cacheId})`)
+  // The toolkit reports a key another job holds, or a failed upload, as a
+  // warning and the ID -1.
+  if (cacheId === -1) core.info(`Did not save mbx cache ${primaryKey}`)
+  else core.info(`Saved mbx cache ${primaryKey} (ID ${cacheId})`)
 }
 
 /**
