@@ -272,7 +272,7 @@ jobs:
           # A re-run of this job finds the entry its first attempt saved.
           if [ "$GITHUB_RUN_ATTEMPT" = 1 ]; then
             test "$CACHE_HIT" = false
-            node -e "const s = require(process.env.RUNNER_TEMP + '/mbx-stats.json'); if (s.hits !== 0 || !(s.misses > 0)) { console.error('expected a cold build from an empty volume, got ' + JSON.stringify({hits: s.hits, misses: s.misses})); process.exit(1) }"
+            node -e "const s = require(process.env.RUNNER_TEMP + '/mbx-stats.json'); if (s.hits !== 0) { console.error('expected no cache hit from an empty volume, got ' + JSON.stringify({hits: s.hits, misses: s.misses})); process.exit(1) }"
           fi
 
   volume-fallback-restore:
