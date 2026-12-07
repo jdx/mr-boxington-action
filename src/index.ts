@@ -123,6 +123,11 @@ import {
   restoreArchiveInMemory
 } from './archive-in-memory.js'
 import {
+  cacheArchiveBytes,
+  type CacheRequest,
+  defaultArchiveSizeDependencies
+} from './archive-size.js'
+import {
   assertObjectsBundleAbsent,
   assertIsolatedObjectsActionStore,
   createObjectsCachePaths,
@@ -812,16 +817,21 @@ async function main(): Promise<void> {
     message => core.debug(message)
   )
   const memoryDirectory = await archiveMemoryDirectory(archiveDeps)
+  const sizeDeps = defaultArchiveSizeDependencies(message => core.debug(message))
+  const restoreCached = ({paths, key, restoreKeys}: CacheRequest): Promise<string | undefined> =>
+    restoreArchiveInMemory(
+      memoryDirectory,
+      () => cache.restoreCache(paths, key, restoreKeys),
+      archiveDeps,
+      () => cacheArchiveBytes({paths, key, restoreKeys}, sizeDeps)
+    )
   // With a key, that entry alone: a selective restore that restores whole
   // again must get the entry it already extracted, not a newer one.
   const restoreEntry = (key?: string): Promise<string | undefined> =>
-    restoreArchiveInMemory(
-      memoryDirectory,
-      () =>
-        key === undefined
-          ? cache.restoreCache(cachePaths, primaryKey, restoreKeys)
-          : cache.restoreCache(cachePaths, key),
-      archiveDeps
+    restoreCached(
+      key === undefined
+        ? {paths: cachePaths, key: primaryKey, restoreKeys}
+        : {paths: cachePaths, key}
     )
   let restoredKey: string | undefined
   try {
@@ -846,12 +856,7 @@ async function main(): Promise<void> {
         targetDirectory,
         selective,
         env: process.env,
-        restore: (paths, key, keys) =>
-          restoreArchiveInMemory(
-            memoryDirectory,
-            () => cache.restoreCache(paths, key, keys),
-            archiveDeps
-          ),
+        restore: (paths, key, keys) => restoreCached({paths, key, restoreKeys: keys}),
         info: message => core.info(message),
         warn: message => core.warning(message)
       })

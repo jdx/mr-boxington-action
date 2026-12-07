@@ -10,7 +10,8 @@ import {
   memAvailableKb,
   MIN_AVAILABLE_KB,
   removeArchiveMemoryDirectory,
-  restoreArchiveInMemory
+  restoreArchiveInMemory,
+  SPARE_KB
 } from '../src/archive-in-memory.js'
 
 const PRIVATE = '/dev/shm/mbx-cache-archive-abc123'
@@ -38,6 +39,7 @@ function fakeDeps(
     }),
     mkdtemp: vi.fn(async (prefix: string) => `${prefix}abc123`),
     readdir: vi.fn(async () => entries),
+    freeBytes: vi.fn(async () => 8 * 1024 * 1024 * 1024),
     remove: vi.fn(async () => {}),
     info: vi.fn(),
     debug: vi.fn(),
@@ -265,6 +267,79 @@ describe('restore in memory', () => {
     const {key, restore} = await run(deps, [undefined, undefined, 'never'])
     expect(key).toBeUndefined()
     expect(restore).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe('room for the archive', () => {
+  const GIB = 1024 * 1024 * 1024
+  const SPARE = SPARE_KB * 1024
+
+  async function restoreOf(bytes: number | undefined, deps: ArchiveInMemoryDependencies) {
+    const seen: (string | undefined)[] = []
+    const key = await restoreArchiveInMemory(
+      PRIVATE,
+      async () => {
+        seen.push(deps.env.RUNNER_TEMP)
+        return 'k'
+      },
+      deps,
+      async () => bytes
+    )
+    expect(key).toBe('k')
+    return seen
+  }
+
+  it('downloads straight to disk when the archive is larger than /dev/shm', async () => {
+    const deps = fakeDeps({
+      readMeminfo: async () => meminfo(14 * 1024 * 1024),
+      freeBytes: async () => 6.25 * GIB
+    })
+    expect(await restoreOf(8_600_156_574, deps)).toEqual(['/home/runner/work/_temp'])
+    expect(deps.info).toHaveBeenCalledTimes(1)
+    expect(deps.info).toHaveBeenCalledWith(
+      'Downloading the cache archive to disk: it is 8201 MiB and there is room for 6400 MiB in /dev/shm'
+    )
+  })
+
+  it('uses memory for an archive that fits with room to spare', async () => {
+    const deps = fakeDeps({freeBytes: async () => GIB})
+    expect(await restoreOf(GIB - SPARE, deps)).toEqual([PRIVATE])
+    expect(deps.info).toHaveBeenCalledWith('Downloading the 768 MiB cache archive to memory (/dev/shm)')
+    expect(await restoreOf(GIB - SPARE + 1, deps)).toEqual(['/home/runner/work/_temp'])
+  })
+
+  it('uses disk for an archive larger than the available memory', async () => {
+    const deps = fakeDeps({freeBytes: async () => 32 * GIB})
+    expect(await restoreOf(9 * GIB, deps)).toEqual(['/home/runner/work/_temp'])
+  })
+
+  it('uses disk for an archive that would cross a cgroup limit', async () => {
+    const files: Record<string, string> = {
+      '/proc/self/cgroup': '0::/\n',
+      '/sys/fs/cgroup/memory.max': `${12 * GIB}\n`,
+      '/sys/fs/cgroup/memory.current': `${7 * GIB}\n`
+    }
+    const deps = fakeDeps({readFile: async file => files[file] ?? ''})
+    expect(await restoreOf(6 * GIB, deps)).toEqual(['/home/runner/work/_temp'])
+  })
+
+  it('needs 4 GiB free in /dev/shm for an archive of unknown size', async () => {
+    const roomy = fakeDeps({freeBytes: async () => 4 * GIB})
+    expect(await restoreOf(undefined, roomy)).toEqual([PRIVATE])
+    const small = fakeDeps({freeBytes: async () => 64 * 1024 * 1024})
+    expect(await restoreOf(undefined, small)).toEqual(['/home/runner/work/_temp'])
+    expect(small.info).toHaveBeenCalledWith(
+      'Downloading the cache archive to disk: /dev/shm has only 64 MiB free'
+    )
+  })
+
+  it('uses memory when the free space cannot be read', async () => {
+    const deps = fakeDeps({
+      freeBytes: async () => {
+        throw new Error('ENOSYS')
+      }
+    })
+    expect(await restoreOf(GIB, deps)).toEqual([PRIVATE])
   })
 })
 
