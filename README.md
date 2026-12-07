@@ -41,9 +41,9 @@ steps:
 This happens only when all of these hold as the action starts:
 
 - mbx's cache directory (`MBX_CACHE_DIR`, by default `~/.cache/mbx` on Linux;
-  `mbx cache dir` prints its `actions` subdirectory) is on a
-  different filesystem from the home directory, or is reached through a
-  symlink. When the directory does not exist yet, its nearest existing parent
+  `mbx cache dir` prints its `actions` subdirectory) is on a different
+  filesystem from the home directory, or is itself a symbolic link. When the
+  directory does not exist yet, the filesystem of its nearest existing parent
   is checked instead.
 - That directory is absent or holds nothing at all.
 - The step can reach the GitHub Actions cache. When it cannot, the action logs
@@ -73,8 +73,26 @@ exactly saves nothing. Jobs whose keys match share one entry; give jobs that
 build different things a different `cache-key-suffix`. The
 `working-directory` input names the workspace the digest is read from.
 
+The fallback never fails a job that plain `local` would pass. A failure
+before the restore leaves the job as plain `local`, with a warning. A failed
+restore or `mbx cache import`, or a failure in the post step's export, save or
+cleanup, is a warning too, and the build goes on from whatever is in the
+store.
+
 A job whose volume already holds anything never touches the GitHub Actions
 cache. To leave an empty volume empty, set `empty-volume-fallback: false`.
+
+Two limits follow from this:
+
+- The first entry for a set of dependencies is saved only by a job that itself
+  started on an empty volume and is allowed to save, which by default means a
+  push to the default branch. Jobs whose volume is already warm never upload
+  anything, so until such a job runs, an empty volume finds nothing to
+  restore.
+- A runner whose mbx cache directory is on another filesystem than the home
+  directory for any other reason, such as a second disk or a tmpfs, gets the
+  fallback too whenever that directory starts empty. Set
+  `empty-volume-fallback: false` on such runners to keep plain `local`.
 
 ## GitHub Actions cache
 

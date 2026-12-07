@@ -14,7 +14,7 @@ inputs:
     description: mbx release version to install, such as "0.4.0", or "latest"; when omitted, use mbx from PATH or install latest
     required: false
   empty-volume-fallback:
-    description: With the local backend, when mbx's store directory is on a different filesystem from the home directory or is reached through a symlink (a mounted cache volume) and holds nothing when the job starts, restore portable mbx objects from the GitHub Actions cache into it, and after a successful job save them under the GitHub backend's save rules; a job whose store already holds anything never touches the GitHub Actions cache; does nothing when the GitHub Actions cache is not available to the step; set to "false" to leave an empty store empty
+    description: With the local backend, when mbx's store directory is on a different filesystem from the home directory or is itself a symbolic link (a mounted cache volume) and holds nothing when the job starts, restore portable mbx objects from the GitHub Actions cache into it, and after a successful job save them under the GitHub backend's save rules; a job whose store already holds anything never touches the GitHub Actions cache; does nothing when the GitHub Actions cache is not available to the step; set to "false" to leave an empty store empty
     default: "true"
   github-token:
     description: GitHub token used to resolve mbx release metadata

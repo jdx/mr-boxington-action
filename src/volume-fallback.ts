@@ -10,8 +10,13 @@
  *
  * The decisions are pure functions of facts gathered elsewhere, so each case
  * can be tested without a mounted volume.
+ *
+ * The fallback must never fail a job that plain `local` would have passed.
+ * A failure before the restore leaves the job as plain `local`; a failed
+ * restore or import, or anything in the post step, only warns, and the build
+ * goes on from whatever is in the store.
  */
-import {existsSync, realpathSync, statSync} from 'node:fs'
+import {existsSync, lstatSync, statSync} from 'node:fs'
 import path from 'node:path'
 
 /** What `isMountedVolume` needs to know about a directory and the home directory. */
@@ -21,34 +26,42 @@ export interface VolumeFacts {
    * yet, as `path.resolve` gives it.
    */
   checked: string
-  /** `realpath` of `checked`. */
-  real: string
   /** The device ID (`stat.dev`) of `checked`. */
   device: number | bigint
   /** The device ID of the user's home directory. */
   homeDevice: number | bigint
+  /** Whether the directory's own path is a symbolic link; an ancestor's link does not count. */
+  storeIsSymlink: boolean
 }
 
 /**
- * Whether a directory is on a mounted volume: reached through a symlink
- * somewhere on its path, or on a different filesystem from the home
- * directory. A volume action either mounts a filesystem at the path or links
- * the path to one.
+ * Whether a directory is on a mounted volume: on a different filesystem from
+ * the home directory, or itself a symbolic link. A volume action either mounts
+ * a filesystem at the path or links the path to one. A link further up the
+ * path, such as a home directory reached through one, is not a volume by
+ * itself; when it leads to another filesystem the device IDs differ.
  */
 export function isMountedVolume(facts: VolumeFacts): boolean {
-  return facts.real !== facts.checked || facts.device !== facts.homeDevice
+  return facts.device !== facts.homeDevice || facts.storeIsSymlink
 }
 
 /** The filesystem calls `volumeFacts` makes, injectable for tests. */
 export interface VolumeProbe {
   exists: (directory: string) => boolean
-  realpath: (directory: string) => string
+  /** Whether the path itself is a symbolic link; false when nothing is there. */
+  isSymlink: (directory: string) => boolean
   device: (directory: string) => number | bigint
 }
 
 export const defaultVolumeProbe: VolumeProbe = {
   exists: directory => existsSync(directory),
-  realpath: directory => realpathSync(directory),
+  isSymlink: directory => {
+    try {
+      return lstatSync(directory).isSymbolicLink()
+    } catch {
+      return false
+    }
+  },
   device: directory => statSync(directory).dev
 }
 
@@ -62,7 +75,8 @@ export function volumeFacts(
   home: string,
   probe: VolumeProbe = defaultVolumeProbe
 ): VolumeFacts {
-  let checked = path.resolve(directory)
+  const store = path.resolve(directory)
+  let checked = store
   while (!probe.exists(checked)) {
     const parent = path.dirname(checked)
     if (parent === checked) break
@@ -70,9 +84,9 @@ export function volumeFacts(
   }
   return {
     checked,
-    real: probe.realpath(checked),
     device: probe.device(checked),
-    homeDevice: probe.device(home)
+    homeDevice: probe.device(home),
+    storeIsSymlink: probe.isSymlink(store)
   }
 }
 
@@ -130,4 +144,41 @@ export function describeVolumeFallback(
     default:
       return undefined
   }
+}
+
+/** The parts of a fallback job whose failure is turned into a warning. */
+export type FallbackStage = 'prepare' | 'restore' | 'import' | 'post'
+
+/**
+ * What a fallback job does when `stage` fails: a failed restore or import
+ * keeps the fallback, so the post step can still save what the build makes;
+ * anything else in the main step leaves the job as plain `local`; the post
+ * step only warns.
+ */
+export function fallbackFailureOutcome(stage: FallbackStage): 'plain-local' | 'continue' {
+  return stage === 'prepare' ? 'plain-local' : 'continue'
+}
+
+const STAGE_ACTIONS: Record<FallbackStage, string> = {
+  prepare: 'be set up',
+  restore: 'restore from the GitHub Actions cache',
+  import: 'import the restored objects with mbx cache import',
+  post: 'export and save the objects'
+}
+
+/** The warning for a failed fallback stage. */
+export function describeFallbackFailure(
+  stage: FallbackStage,
+  error: unknown,
+  storeDirectory: string
+): string {
+  const reason = error instanceof Error ? error.message : String(error)
+  const after =
+    fallbackFailureOutcome(stage) === 'plain-local'
+      ? 'continuing as the plain local backend; '
+      : ''
+  return (
+    `The empty-volume fallback could not ${STAGE_ACTIONS[stage]} (${reason}); ` +
+    `${after}the build continues from whatever is in mbx's store at ${storeDirectory}`
+  )
 }

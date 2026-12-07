@@ -3,7 +3,9 @@ import os from 'node:os'
 import path from 'node:path'
 import {afterEach, describe, expect, it} from 'vitest'
 import {
+  describeFallbackFailure,
   describeVolumeFallback,
+  fallbackFailureOutcome,
   isMountedVolume,
   mbxCacheRoot,
   volumeFacts,
@@ -25,16 +27,16 @@ afterEach(async () => {
   await Promise.all(temporaryRoots.splice(0).map(root => rm(root, {recursive: true, force: true})))
 })
 
-/** A probe over a fixed set of directories, each with a device and a real path. */
-function fakeProbe(directories: Record<string, {device: number; real?: string}>): VolumeProbe {
-  const entry = (directory: string): {device: number; real?: string} => {
+/** A probe over a fixed set of directories, each with a device and whether its own path is a link. */
+function fakeProbe(directories: Record<string, {device: number; link?: boolean}>): VolumeProbe {
+  const entry = (directory: string): {device: number; link?: boolean} => {
     const found = directories[directory]
     if (!found) throw new Error(`ENOENT: ${directory}`)
     return found
   }
   return {
     exists: directory => directory in directories,
-    realpath: directory => entry(directory).real ?? directory,
+    isSymlink: directory => directories[directory]?.link ?? false,
     device: directory => entry(directory).device
   }
 }
@@ -45,21 +47,25 @@ describe('mounted volume test', () => {
 
   it('finds a store on another filesystem from the home directory', () => {
     const facts = volumeFacts(store, home, fakeProbe({[home]: {device: 1}, [store]: {device: 2}}))
-    expect(facts).toEqual({checked: store, real: store, device: 2, homeDevice: 1})
+    expect(facts).toEqual({checked: store, device: 2, homeDevice: 1, storeIsSymlink: false})
     expect(isMountedVolume(facts)).toBe(true)
   })
 
-  it('finds a store reached through a symlink on the same filesystem', () => {
-    const facts = volumeFacts(
-      store,
-      home,
-      fakeProbe({[home]: {device: 1}, [store]: {device: 1, real: path.resolve('/mnt/volume/mbx')}})
-    )
+  it('finds a store whose own path is a symlink on the same filesystem', () => {
+    const facts = volumeFacts(store, home, fakeProbe({[home]: {device: 1}, [store]: {device: 1, link: true}}))
+    expect(facts.storeIsSymlink).toBe(true)
     expect(isMountedVolume(facts)).toBe(true)
   })
 
   it('leaves a store on the home directory filesystem alone', () => {
     const facts = volumeFacts(store, home, fakeProbe({[home]: {device: 1}, [store]: {device: 1}}))
+    expect(isMountedVolume(facts)).toBe(false)
+  })
+
+  it('leaves a store alone when only the home directory is reached through a symlink', () => {
+    // The home directory is a link on the same filesystem; the store below it is not.
+    const facts = volumeFacts(store, home, fakeProbe({[home]: {device: 1, link: true}, [store]: {device: 1}}))
+    expect(facts.storeIsSymlink).toBe(false)
     expect(isMountedVolume(facts)).toBe(false)
   })
 
@@ -74,24 +80,27 @@ describe('mounted volume test', () => {
   })
 
   it('compares device IDs of either type as given', () => {
-    expect(isMountedVolume({checked: store, real: store, device: 5n, homeDevice: 5n})).toBe(false)
-    expect(isMountedVolume({checked: store, real: store, device: 5n, homeDevice: 6n})).toBe(true)
+    const facts = {checked: store, storeIsSymlink: false}
+    expect(isMountedVolume({...facts, device: 5n, homeDevice: 5n})).toBe(false)
+    expect(isMountedVolume({...facts, device: 5n, homeDevice: 6n})).toBe(true)
   })
 
-  it('sees a real symlink, and a real directory as no volume', async () => {
+  it('on disk, sees a linked store, and not a store below a linked home', async () => {
     const root = await makeTemp()
-    const fakeHome = path.join(root, 'home')
+    const realHome = path.join(root, 'real-home')
     const target = path.join(root, 'volume')
-    await mkdir(fakeHome)
+    await mkdir(path.join(realHome, '.cache'), {recursive: true})
     await mkdir(target)
-    await mkdir(path.join(fakeHome, '.cache'))
-    const linked = path.join(fakeHome, '.cache', 'mbx')
+    const linked = path.join(realHome, '.cache', 'mbx')
     await symlink(target, linked, 'dir')
-    expect(isMountedVolume(volumeFacts(linked, fakeHome))).toBe(true)
-    // A missing store below the link is judged by the link.
-    expect(isMountedVolume(volumeFacts(path.join(linked, 'actions'), fakeHome))).toBe(true)
-    const plain = path.join(fakeHome, 'plain', 'mbx')
-    expect(isMountedVolume(volumeFacts(plain, fakeHome))).toBe(false)
+    expect(isMountedVolume(volumeFacts(linked, realHome))).toBe(true)
+    // A home directory reached through a link, with a plain store below it.
+    const linkedHome = path.join(root, 'home')
+    await symlink(realHome, linkedHome, 'dir')
+    await mkdir(path.join(realHome, 'plain'))
+    expect(isMountedVolume(volumeFacts(path.join(linkedHome, 'plain'), linkedHome))).toBe(false)
+    // And a store that does not exist yet below it.
+    expect(isMountedVolume(volumeFacts(path.join(linkedHome, 'missing', 'mbx'), linkedHome))).toBe(false)
   })
 })
 
@@ -146,5 +155,29 @@ describe('empty volume fallback decision', () => {
     expect(describeVolumeFallback('disabled', store)).toBeUndefined()
     expect(describeVolumeFallback('not-volume', store)).toBeUndefined()
     expect(describeVolumeFallback('not-empty', store)).toBeUndefined()
+  })
+})
+
+describe('empty volume fallback failures', () => {
+  const store = '/home/runner/.cache/mbx'
+
+  it('leaves the job as plain local only for a failure before the restore', () => {
+    expect(fallbackFailureOutcome('prepare')).toBe('plain-local')
+    expect(fallbackFailureOutcome('restore')).toBe('continue')
+    expect(fallbackFailureOutcome('import')).toBe('continue')
+    expect(fallbackFailureOutcome('post')).toBe('continue')
+  })
+
+  it('names what failed and says the build goes on from the store', () => {
+    expect(describeFallbackFailure('import', new Error('mbx exited with code 1'), store)).toBe(
+      'The empty-volume fallback could not import the restored objects with mbx cache import ' +
+        "(mbx exited with code 1); the build continues from whatever is in mbx's store at " +
+        '/home/runner/.cache/mbx'
+    )
+    expect(describeFallbackFailure('prepare', 'no key', store)).toMatch(
+      /could not be set up \(no key\); continuing as the plain local backend; the build continues/
+    )
+    expect(describeFallbackFailure('restore', new Error('x'), store)).toMatch(/could not restore from the GitHub Actions cache/)
+    expect(describeFallbackFailure('post', new Error('x'), store)).toMatch(/could not export and save the objects/)
   })
 })

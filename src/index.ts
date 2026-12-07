@@ -13,8 +13,10 @@ import {dependencyKey} from './dependency-key.js'
 import {flushed, runStep} from './exit.js'
 import {
   aliasedInput,
+  type Backend,
   type BundleForm,
   type GithubCacheMode,
+  type TargetModeSettings,
   cacheLinksValue,
   carriedStateCollectionEnv,
   cacheRevision,
@@ -141,11 +143,13 @@ import {
   type ObjectsCachePaths
 } from './objects-cache.js'
 import {
+  describeFallbackFailure,
   describeVolumeFallback,
   isMountedVolume,
   mbxCacheRoot,
   volumeFacts,
   volumeFallbackDecision,
+  type VolumeFacts,
   type VolumeFallbackDecision
 } from './volume-fallback.js'
 import {
@@ -239,20 +243,28 @@ async function leaveCallingCard(note: string, rows: CallingCardRow[]): Promise<v
  */
 function decideVolumeFallback(store: string): VolumeFallbackDecision {
   const enabled = core.getBooleanInput('empty-volume-fallback')
-  let mountedVolume = false
-  if (enabled) {
-    try {
-      mountedVolume = isMountedVolume(volumeFacts(store, homedir()))
-    } catch (error) {
-      core.debug(`Could not tell whether ${store} is on a mounted volume: ${String(error)}`)
-    }
+  if (!enabled) return 'disabled'
+  let facts: VolumeFacts | undefined
+  try {
+    facts = volumeFacts(store, homedir())
+  } catch (error) {
+    core.debug(`Could not tell whether ${store} is on a mounted volume: ${String(error)}`)
   }
-  return volumeFallbackDecision({
+  const hadEntries = directoryHasEntries(store)
+  const runtimeAvailable = hasGithubCacheRuntime()
+  const decision = volumeFallbackDecision({
     enabled,
-    mountedVolume,
-    storeEmpty: mountedVolume && !directoryHasEntries(store),
-    runtimeAvailable: hasGithubCacheRuntime()
+    mountedVolume: facts ? isMountedVolume(facts) : false,
+    storeEmpty: !hadEntries,
+    runtimeAvailable
   })
+  core.debug(
+    `empty-volume-fallback: store ${store}, checked ${facts?.checked ?? 'unknown'}, ` +
+      `device ${String(facts?.device ?? 'unknown')}, home device ${String(facts?.homeDevice ?? 'unknown')}, ` +
+      `store is a symlink ${facts?.storeIsSymlink ?? 'unknown'}, had entries ${hadEntries}, ` +
+      `cache runtime ${runtimeAvailable ? 'found' : 'missing'}, decision ${decision}`
+  )
+  return decision
 }
 
 /**
@@ -589,32 +601,41 @@ async function main(): Promise<void> {
     }
   }
 
-  let volumeFallback = false
-  let volumeStore = ''
   if (backend === 'local') {
     if (!installed) throw new Error('mbx setup did not complete')
     const cacheDir = await capture(installed.bin, ['cache', 'dir'])
     // Before anything below creates a directory in the store.
-    volumeStore = mbxCacheRoot(cacheDir)
+    const volumeStore = mbxCacheRoot(cacheDir)
     const decision = decideVolumeFallback(volumeStore)
     const described = describeVolumeFallback(decision, volumeStore)
     if (described) core.info(described)
-    volumeFallback = decision === 'apply'
     core.exportVariable('MBX_REMOTE_URL', '')
-    if (!volumeFallback) {
-      core.info(`Set up mbx ${installed.version}`)
-      core.setOutput('mbx-version', installed.version)
-      core.setOutput('volume-fallback', 'false')
-      core.saveState(POST_STATE, backend)
-      core.saveState(MBX_STATE, installed.bin)
-      await mkdir(cacheDir, {recursive: true})
-      await leaveCallingCard('Everything is being kept on the premises.', [
-        {label: 'mbx', value: installed.version},
-        {label: 'Backend', value: 'local filesystem'},
-        {label: 'Cache', value: cacheDir}
-      ])
-      return
+    if (decision !== 'apply') return finishPlainLocal(installed, cacheDir)
+    try {
+      await runCacheBackend({
+        backend,
+        requestedCacheMode,
+        installed,
+        isolateObjectsCache,
+        cleanTargetBeforeExport,
+        targetCache,
+        targetSettings,
+        githubToken,
+        toolDirectory,
+        volumeFallback: true,
+        volumeStore
+      })
+    } catch (error) {
+      // Whatever failed before the restore, or after it outside the restore
+      // and import, which only warn: the job goes on as plain local would.
+      core.warning(describeFallbackFailure('prepare', error, volumeStore))
+      core.saveState(VOLUME_FALLBACK_STATE, '')
+      for (const name of [CACHE_BUNDLE_NAME, CACHE_ARCHIVE_NAME]) {
+        await removeVolumeBundle(path.join(cacheDir, name))
+      }
+      await finishPlainLocal(installed, cacheDir)
     }
+    return
   }
 
   if (backend === 'remote') {
@@ -634,6 +655,68 @@ async function main(): Promise<void> {
     return
   }
 
+  await runCacheBackend({
+    backend,
+    requestedCacheMode,
+    installed,
+    isolateObjectsCache,
+    cleanTargetBeforeExport,
+    targetCache,
+    targetSettings,
+    githubToken,
+    toolDirectory,
+    volumeFallback: false,
+    volumeStore: ''
+  })
+}
+
+/** What `main` settled before the GitHub cache backend, or a local fallback to it, runs. */
+interface CacheBackendSetup {
+  backend: Backend
+  requestedCacheMode: GithubCacheMode
+  installed?: MbxInstallation
+  isolateObjectsCache: boolean
+  cleanTargetBeforeExport: boolean
+  targetCache: boolean
+  targetSettings?: TargetModeSettings
+  githubToken: string
+  toolDirectory: string
+  /** Whether this is the local backend's fallback for an empty volume. */
+  volumeFallback: boolean
+  /** mbx's cache directory on that volume; empty otherwise. */
+  volumeStore: string
+}
+
+/** What plain `local` does once mbx is installed: keep everything on the premises. */
+async function finishPlainLocal(installed: MbxInstallation, cacheDir: string): Promise<void> {
+  core.info(`Set up mbx ${installed.version}`)
+  core.setOutput('mbx-version', installed.version)
+  core.setOutput('volume-fallback', 'false')
+  core.saveState(POST_STATE, 'local')
+  core.saveState(MBX_STATE, installed.bin)
+  await mkdir(cacheDir, {recursive: true})
+  await leaveCallingCard('Everything is being kept on the premises.', [
+    {label: 'mbx', value: installed.version},
+    {label: 'Backend', value: 'local filesystem'},
+    {label: 'Cache', value: cacheDir}
+  ])
+}
+
+/** Restore, import and record the GitHub Actions cache for the post step. */
+async function runCacheBackend(setup: CacheBackendSetup): Promise<void> {
+  const {
+    backend,
+    requestedCacheMode,
+    isolateObjectsCache,
+    cleanTargetBeforeExport,
+    targetCache,
+    targetSettings,
+    githubToken,
+    toolDirectory,
+    volumeFallback,
+    volumeStore
+  } = setup
+  let installed = setup.installed
   // An empty volume's fallback is always the non-isolated objects payload:
   // the target payload keeps its own mbx store in its tool directory.
   const githubCacheMode: GithubCacheMode = volumeFallback ? 'objects' : requestedCacheMode
@@ -666,7 +749,9 @@ async function main(): Promise<void> {
     githubCacheMode === 'objects'
       ? `github-actions-${context.runId}-${context.runAttempt}-${randomUUID()}`
       : ''
-  if (exportGroup) core.exportVariable('MBX_CACHE_EXPORT_GROUP', exportGroup)
+  // A fallback job exports it once the restore is done: a failure before
+  // then leaves the job as plain local, which sets no group.
+  if (exportGroup && !volumeFallback) core.exportVariable('MBX_CACHE_EXPORT_GROUP', exportGroup)
   if (githubCacheMode === 'target') {
     core.exportVariable('MBX_REMOTE_URL', '')
     core.exportVariable('MBX_TARGET_VIEWS', '0')
@@ -916,6 +1001,12 @@ async function main(): Promise<void> {
         info: message => core.info(message),
         warn: message => core.warning(message)
       })
+    } else if (volumeFallback) {
+      try {
+        restoredKey = await restoreEntry()
+      } catch (error) {
+        core.warning(describeFallbackFailure('restore', error, volumeStore))
+      }
     } else {
       restoredKey = await restoreEntry()
     }
@@ -982,9 +1073,10 @@ async function main(): Promise<void> {
     } else {
       try {
         await exec.exec(installed.bin, ['cache', 'import', cacheArchive])
+      } catch (error) {
+        if (!volumeFallback) throw error
+        core.warning(describeFallbackFailure('import', error, volumeStore))
       } finally {
-        // Also when the import fails: the job then fails, and the volume may
-        // still be kept.
         if (volumeFallback) await removeVolumeBundle(cacheArchive)
       }
     }
@@ -1038,7 +1130,10 @@ async function main(): Promise<void> {
   }
   // The volume keeps what was imported, not the bundle, whether or not this
   // job succeeds. A restore that failed part way can leave part of one.
-  if (volumeFallback) await removeVolumeBundle(cacheArchive)
+  if (volumeFallback) {
+    await removeVolumeBundle(cacheArchive)
+    core.exportVariable('MBX_CACHE_EXPORT_GROUP', exportGroup)
+  }
   const hit = restoredKey === primaryKey
   core.setOutput('volume-fallback', volumeFallback ? 'true' : 'false')
   core.setOutput('cache-hit', hit ? 'true' : 'false')
@@ -1263,6 +1358,10 @@ async function post(): Promise<void> {
   // whether the save happened, was skipped or failed.
   try {
     await postCache()
+  } catch (error) {
+    core.warning(
+      describeFallbackFailure('post', error, mbxCacheRoot(path.dirname(core.getState(CACHE_ARCHIVE_STATE))))
+    )
   } finally {
     await removeVolumeBundle(core.getState(CACHE_ARCHIVE_STATE))
   }
