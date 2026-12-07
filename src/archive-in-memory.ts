@@ -1,4 +1,4 @@
-import {mkdtemp, readFile, readdir, rm} from 'node:fs/promises'
+import {mkdtemp, readFile, readdir, rm, statfs} from 'node:fs/promises'
 import path from 'node:path'
 
 /**
@@ -15,6 +15,12 @@ export const MEMORY_ROOT = '/dev/shm'
 /** The least `MemAvailable` (in kB) before the archive is downloaded to memory: 4 GiB. */
 export const MIN_AVAILABLE_KB = 4 * 1024 * 1024
 
+/**
+ * Left free beside an archive of known size (in kB): 256 MiB. The compiler
+ * warm's archive may land in memory at the same time.
+ */
+export const SPARE_KB = 256 * 1024
+
 export interface ArchiveInMemoryDependencies {
   platform: string
   env: NodeJS.ProcessEnv
@@ -25,6 +31,8 @@ export interface ArchiveInMemoryDependencies {
   /** Creates a private directory whose name starts with `prefix`; may throw. */
   mkdtemp: (prefix: string) => Promise<string>
   readdir: (directory: string) => Promise<string[]>
+  /** The bytes free on the filesystem holding `directory`; may throw. */
+  freeBytes: (directory: string) => Promise<number>
   /** Removes a directory recursively; may throw. */
   remove: (directory: string) => Promise<void>
   info: (message: string) => void
@@ -42,6 +50,10 @@ export function defaultArchiveInMemoryDependencies(
     readFile: file => readFile(file, 'utf8'),
     mkdtemp: prefix => mkdtemp(prefix),
     readdir: directory => readdir(directory),
+    freeBytes: async directory => {
+      const stats = await statfs(directory)
+      return stats.bavail * stats.bsize
+    },
     remove: directory => rm(directory, {recursive: true, force: true}),
     info,
     debug
@@ -154,7 +166,45 @@ async function withRunnerTemp<T>(
 }
 
 /**
- * Runs `restore`, downloading the archive into `directory` when there is one.
+ * Why the archive should not be downloaded into `directory`, or undefined when
+ * it fits. tmpfs has a size of its own, often half the machine's memory and
+ * far less in a container, so free memory alone does not show that it does.
+ * An archive of unknown size needs `MIN_AVAILABLE_KB` free there.
+ */
+async function whyNotInMemory(
+  directory: string,
+  archiveBytes: number | undefined,
+  deps: ArchiveInMemoryDependencies
+): Promise<string | undefined> {
+  let free: number
+  try {
+    free = await deps.freeBytes(directory)
+  } catch (error) {
+    deps.debug(`Could not read the free space in ${MEMORY_ROOT}: ${String(error)}`)
+    return undefined
+  }
+  const mib = (bytes: number): string => `${Math.floor(bytes / 1048576)} MiB`
+  if (archiveBytes === undefined) {
+    if (free >= MIN_AVAILABLE_KB * 1024) return undefined
+    return `${MEMORY_ROOT} has only ${mib(free)} free`
+  }
+  // The archive's pages also have to fit in memory and below any cgroup limit.
+  let room = free
+  try {
+    const available = memAvailableKb(await deps.readMeminfo())
+    if (available !== undefined) room = Math.min(room, available * 1024)
+  } catch {
+    // `archiveMemoryDirectory` already read it once; go by the other figures.
+  }
+  const headroom = await cgroupHeadroomKb(deps)
+  if (headroom !== undefined) room = Math.min(room, headroom * 1024)
+  if (archiveBytes + SPARE_KB * 1024 <= room) return undefined
+  return `it is ${mib(archiveBytes)} and there is room for ${mib(room)} in ${MEMORY_ROOT}`
+}
+
+/**
+ * Runs `restore`, downloading the archive into `directory` when there is one
+ * and the archive fits. `archiveBytes` finds its size before the download.
  * `@actions/cache` reports a failed download or extraction as a miss, but it
  * only creates its temporary directory after a hit; so a miss that left
  * something in `directory` is retried once with the archive on disk.
@@ -164,10 +214,18 @@ async function withRunnerTemp<T>(
 export async function restoreArchiveInMemory(
   directory: string | undefined,
   restore: () => Promise<string | undefined>,
-  deps: ArchiveInMemoryDependencies
+  deps: ArchiveInMemoryDependencies,
+  archiveBytes: () => Promise<number | undefined> = async () => undefined
 ): Promise<string | undefined> {
   if (!directory) return restore()
-  deps.info(`Downloading the cache archive to memory (${MEMORY_ROOT})`)
+  const bytes = await archiveBytes()
+  const reason = await whyNotInMemory(directory, bytes, deps)
+  if (reason) {
+    deps.info(`Downloading the cache archive to disk: ${reason}`)
+    return restore()
+  }
+  const size = bytes === undefined ? '' : `${Math.ceil(bytes / 1048576)} MiB `
+  deps.info(`Downloading the ${size}cache archive to memory (${MEMORY_ROOT})`)
   const restoredKey = await withRunnerTemp(deps.env, directory, restore)
   if (restoredKey) return restoredKey
   let entries: string[]
