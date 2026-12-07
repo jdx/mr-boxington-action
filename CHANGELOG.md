@@ -1,6 +1,23 @@
 # Changelog
 
 ---
+## [1.9.0](https://github.com/jdx/mr-boxington-action/compare/v1.8.1..v1.9.0) - 2026-12-07
+
+### 🚀 Features
+
+- **(cache)** add save-when and incremental inputs (#132) by [@jdx](https://github.com/jdx) in [#132](https://github.com/jdx/mr-boxington-action/pull/132)
+- **(cache)** save the target tree only when dependencies change, and the incremental state on every push (#133) by [@jdx](https://github.com/jdx) in [#133](https://github.com/jdx/mr-boxington-action/pull/133)
+
+### 🐛 Bug Fixes
+
+- **(cache)** stop replaced crate builds accumulating in the target cache entry (#130) by [@jdx](https://github.com/jdx) in [#130](https://github.com/jdx/mr-boxington-action/pull/130)
+- **(cache)** download an archive too large for /dev/shm straight to disk (#136) by [@jdx](https://github.com/jdx) in [#136](https://github.com/jdx/mr-boxington-action/pull/136)
+
+### ⚙️ Miscellaneous Tasks
+
+- **(deps)** bump jdx/mise-action from 5.3.0 to 5.4.0 (#134) by [@dependabot[bot]](https://github.com/dependabot[bot]) in [#134](https://github.com/jdx/mr-boxington-action/pull/134)
+
+---
 ## [1.8.1](https://github.com/jdx/mr-boxington-action/compare/v1.8.0..v1.8.1) - 2026-12-04
 
 ### 🐛 Bug Fixes
