@@ -231,6 +231,124 @@ jobs:
           GENERATION: selective-ci-${{ github.run_id }}
         run: node .github/e2e/selective-restore.mjs clean
 
+  # The local backend's empty-volume fallback, with a tmpfs standing in for a
+  # cache volume mounted over mbx's cache directory. The first job starts from
+  # an empty volume and saves; the second starts from another empty volume and
+  # restores what the first saved.
+  volume-fallback-save:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Both jobs key the entry on the same compiler, as in `selective-save`.
+    env:
+      RUSTUP_TOOLCHAIN: "1.100.1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install the toolchain both jobs build with
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+      - name: Mount an empty volume over mbx's cache directory
+        run: |
+          mkdir -p ~/.cache/mbx
+          sudo mount -t tmpfs -o "size=4g,uid=$(id -u),gid=$(id -g)" tmpfs ~/.cache/mbx
+      - id: mbx
+        uses: ./
+        with:
+          backend: local
+          # One generation per workflow run, so the restoring job finds this
+          # job's entry and no other.
+          cache-generation: volume-ci-${{ github.run_id }}
+          working-directory: .github/e2e/fixture
+          save-on-pull-request: true
+      - name: Check the fallback applied and restored nothing
+        env:
+          VOLUME_FALLBACK: ${{ steps.mbx.outputs.volume-fallback }}
+          CACHE_HIT: ${{ steps.mbx.outputs.cache-hit }}
+        run: |
+          test "$VOLUME_FALLBACK" = true
+          test "$(mbx cache dir)" = "$HOME/.cache/mbx/actions"
+          test ! -e "$(mbx cache dir)/github-actions-cache-v1"
+          MBX_STATS_REPORT="$RUNNER_TEMP/mbx-stats.json" mbx build --locked --manifest-path .github/e2e/fixture/Cargo.toml
+          # A re-run of this job finds the entry its first attempt saved.
+          if [ "$GITHUB_RUN_ATTEMPT" = 1 ]; then
+            test "$CACHE_HIT" = false
+            node -e "const s = require(process.env.RUNNER_TEMP + '/mbx-stats.json'); if (s.hits !== 0 || !(s.misses > 0)) { console.error('expected a cold build from an empty volume, got ' + JSON.stringify({hits: s.hits, misses: s.misses})); process.exit(1) }"
+          fi
+
+  volume-fallback-restore:
+    needs: volume-fallback-save
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # The saving job's toolchain, for the reason given there.
+    env:
+      RUSTUP_TOOLCHAIN: "1.100.1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install the toolchain both jobs build with
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+      - name: Mount an empty volume over mbx's cache directory
+        run: |
+          mkdir -p ~/.cache/mbx
+          sudo mount -t tmpfs -o "size=4g,uid=$(id -u),gid=$(id -g)" tmpfs ~/.cache/mbx
+      - id: mbx
+        uses: ./
+        with:
+          backend: local
+          cache-generation: volume-ci-${{ github.run_id }}
+          working-directory: .github/e2e/fixture
+      - name: Check the volume was filled from the saved entry
+        env:
+          VOLUME_FALLBACK: ${{ steps.mbx.outputs.volume-fallback }}
+          CACHE_HIT: ${{ steps.mbx.outputs.cache-hit }}
+          # A fork's pull request saves nothing for this job to restore.
+          EXPECT_SAVED: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+        run: |
+          test "$VOLUME_FALLBACK" = true
+          test "$(mbx cache dir)" = "$HOME/.cache/mbx/actions"
+          # The bundle is imported and removed; only its objects stay on the volume.
+          test ! -e "$(mbx cache dir)/github-actions-cache-v1"
+          test ! -e "$(mbx cache dir)/github-actions-cache-v1.tar"
+          test ! -e "$HOME/.cache/mbx/github-actions-cache-v1"
+          if [ "$EXPECT_SAVED" != true ]; then
+            echo "A fork's pull request saved no entry; not checking the restore"
+            exit 0
+          fi
+          test "$CACHE_HIT" = true
+          MBX_STATS_REPORT="$RUNNER_TEMP/mbx-stats.json" mbx build --locked --manifest-path .github/e2e/fixture/Cargo.toml
+          node -e "const s = require(process.env.RUNNER_TEMP + '/mbx-stats.json'); if (!(s.hits > 0) || s.misses !== 0) { console.error('expected every compilation from the restored objects, got ' + JSON.stringify({hits: s.hits, misses: s.misses})); process.exit(1) }"
+
+  # A volume that already holds anything is left to the local backend as it
+  # always was: no GitHub Actions cache, and no save.
+  volume-warm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Mount a volume that already holds a file over mbx's cache directory
+        run: |
+          mkdir -p ~/.cache/mbx
+          sudo mount -t tmpfs -o "size=4g,uid=$(id -u),gid=$(id -g)" tmpfs ~/.cache/mbx
+          echo warm > ~/.cache/mbx/marker
+      - id: mbx
+        uses: ./
+        with:
+          backend: local
+          cache-generation: volume-warm-ci-${{ github.run_id }}
+      - name: Check the local backend behaved as plain local
+        env:
+          VOLUME_FALLBACK: ${{ steps.mbx.outputs.volume-fallback }}
+          SAVE_ELIGIBLE: ${{ steps.mbx.outputs.cache-save-eligible }}
+          PRIMARY_KEY: ${{ steps.mbx.outputs.cache-primary-key }}
+        run: |
+          test "$VOLUME_FALLBACK" = false
+          test -z "$SAVE_ELIGIBLE"
+          test -z "$PRIMARY_KEY"
+          test -z "${MBX_CACHE_EXPORT_GROUP+set}"
+
   toolchain:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -373,7 +491,7 @@ jobs:
 
   final:
     permissions: {}
-    needs: [action, hk, remote, remote-missing, selective-restore, selective-save, selective-unchanged, server, target, test, toolchain]
+    needs: [action, hk, remote, remote-missing, selective-restore, selective-save, selective-unchanged, server, target, test, toolchain, volume-fallback-restore, volume-fallback-save, volume-warm]
     runs-on: ubuntu-latest
     timeout-minutes: 1
     # Run on success or upstream failure but skip when the workflow is cancelled

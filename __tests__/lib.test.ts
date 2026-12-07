@@ -29,6 +29,7 @@ import {
   pullRequestRestoreKey,
   remoteExports,
   remoteStatus,
+  hasGithubCacheRuntime,
   requireGithubCacheRuntime,
   releaseTarget,
   rustcIdentityArgs,
@@ -121,6 +122,20 @@ describe('inputs', () => {
     expect(() => requireGithubCacheRuntime({ACTIONS_RUNTIME_TOKEN: 'runtime-token'})).toThrow(
       /ACTIONS_CACHE_URL or ACTIONS_RESULTS_URL/
     )
+  })
+
+  it('reports the runtime without throwing for the empty volume fallback', () => {
+    expect(hasGithubCacheRuntime({})).toBe(false)
+    expect(hasGithubCacheRuntime({ACTIONS_RUNTIME_TOKEN: 'runtime-token'})).toBe(false)
+    expect(
+      hasGithubCacheRuntime({ACTIONS_RUNTIME_TOKEN: 'runtime-token', ACTIONS_CACHE_URL: 'https://cache.example.test'})
+    ).toBe(true)
+    expect(
+      hasGithubCacheRuntime({ACTIONS_CACHE_SERVICE_V2: 'true', ACTIONS_RUNTIME_TOKEN: 'runtime-token', ACTIONS_CACHE_URL: 'https://cache.example.test'})
+    ).toBe(false)
+    expect(
+      hasGithubCacheRuntime({ACTIONS_CACHE_SERVICE_V2: 'true', ACTIONS_RUNTIME_TOKEN: 'runtime-token', ACTIONS_RESULTS_URL: 'https://results.example.test'})
+    ).toBe(true)
   })
 
   it('explains that direct bundle invocation is unsupported', () => {
@@ -290,6 +305,16 @@ describe('inputs', () => {
     expect(githubCacheGeneration('v2', 'objects')).toBe('v2')
     expect(githubCacheGeneration('v2', 'objects', 'directory')).toBe('v2-dir')
     expect(githubCacheGeneration('v2', 'target', 'directory')).toBe('v2-target')
+  })
+
+  it('keeps an empty volume fallback out of the GitHub backend objects key space', () => {
+    expect(githubCacheGeneration('v2', 'objects', 'tar', true)).toBe('v2-volume')
+    expect(githubCacheGeneration('v2', 'objects', 'directory', true)).toBe('v2-volume-dir')
+    expect(githubCacheGeneration('v2', 'objects', 'directory', false)).toBe('v2-dir')
+    expect(githubCacheGeneration('v2', 'objects', 'tar', false)).toBe('v2')
+    // Its keys share no prefix with the GitHub backend's generated restore key.
+    const fallback = generatedKey('linux', 'x64', githubCacheGeneration('v2', 'objects', 'directory', true), 'norust', 'deps-0123456789abcdef')
+    expect(fallback.startsWith(generatedRestoreKey('linux', 'x64', githubCacheGeneration('v2', 'objects', 'directory'), 'norust'))).toBe(false)
   })
 
   it('uses a directory bundle only where mbx understands one', () => {
