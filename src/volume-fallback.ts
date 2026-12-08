@@ -16,6 +16,7 @@
  * restore or import, or anything in the post step, only warns, and the build
  * goes on from whatever is in the store.
  */
+import {createHash} from 'node:crypto'
 import {existsSync, lstatSync, readdirSync, statSync} from 'node:fs'
 import path from 'node:path'
 
@@ -193,13 +194,19 @@ export function describeFallbackFailure(
  * would restore that one job's objects. The toolchain comes first so that a
  * job with no entry of its own can still restore another job's entry for the
  * same compiler through the toolchain's prefix.
+ *
+ * The job's ID is written as it is and closed with a `.`, a character no job
+ * ID contains, so the restore prefix of `build` does not also match the
+ * entries of `build-test`, and no two IDs share a segment. A name that is not
+ * a job ID (GitHub allows letters, digits, `_` and `-`), or is too long for a
+ * key, is replaced by a digest of all of it.
  */
 export function fallbackKeyScope(toolchain: string, job: string | undefined): string {
-  const name = (job ?? '')
-    .replace(/[^A-Za-z0-9._-]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 64)
-  return name ? `${toolchain}-job-${name}` : toolchain
+  if (!job) return toolchain
+  const name = /^[A-Za-z0-9_-]{1,64}$/.test(job)
+    ? job
+    : `.${createHash('sha256').update(job).digest('hex').slice(0, 16)}`
+  return `${toolchain}-job-${name}.`
 }
 
 /** What a look inside mbx's cache directory found. */

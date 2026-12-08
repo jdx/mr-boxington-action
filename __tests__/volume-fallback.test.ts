@@ -14,6 +14,7 @@ import {
   volumeFallbackDecision,
   type VolumeProbe
 } from '../src/volume-fallback.js'
+import {generatedKey, generatedRestoreKey} from '../src/lib.js'
 
 const temporaryRoots: string[] = []
 
@@ -185,22 +186,41 @@ describe('empty volume fallback failures', () => {
 })
 
 describe('empty volume fallback key scope', () => {
+  const toolchain = 'rust-0123456789ab'
+
   it('names the job after the toolchain so each job saves its own entry', () => {
-    expect(fallbackKeyScope('rust-0123456789ab', 'build')).toBe('rust-0123456789ab-job-build')
-    expect(fallbackKeyScope('rust-0123456789ab', 'ci-other')).toBe('rust-0123456789ab-job-ci-other')
+    expect(fallbackKeyScope(toolchain, 'build')).toBe('rust-0123456789ab-job-build.')
+    expect(fallbackKeyScope(toolchain, 'ci-other')).toBe('rust-0123456789ab-job-ci-other.')
     // The toolchain's own prefix still matches every job's scope.
-    expect(fallbackKeyScope('rust-0123456789ab', 'build').startsWith('rust-0123456789ab-')).toBe(true)
+    expect(fallbackKeyScope(toolchain, 'build').startsWith(`${toolchain}-`)).toBe(true)
   })
 
   it('keeps the toolchain segment alone when the runner names no job', () => {
-    expect(fallbackKeyScope('rust-0123456789ab', undefined)).toBe('rust-0123456789ab')
+    expect(fallbackKeyScope(toolchain, undefined)).toBe(toolchain)
     expect(fallbackKeyScope('norust', '')).toBe('norust')
-    expect(fallbackKeyScope('norust', ' / ')).toBe('norust')
   })
 
-  it('keeps a job name to characters a cache key accepts, and bounded', () => {
-    expect(fallbackKeyScope('norust', 'unit tests, linux')).toBe('norust-job-unit-tests-linux')
-    expect(fallbackKeyScope('norust', 'a'.repeat(200))).toBe(`norust-job-${'a'.repeat(64)}`)
+  it('gives a job a restore prefix no other job\'s keys begin with', () => {
+    const key = (job: string) =>
+      generatedKey('linux', 'x64', 'v2-volume-dir', fallbackKeyScope(toolchain, job), 'deps-1')
+    const prefix = (job: string) =>
+      generatedRestoreKey('linux', 'x64', 'v2-volume-dir', fallbackKeyScope(toolchain, job))
+    expect(key('build').startsWith(prefix('build'))).toBe(true)
+    expect(key('build-test').startsWith(prefix('build'))).toBe(false)
+    expect(key('build-').startsWith(prefix('build'))).toBe(false)
+    expect(key('build').startsWith(prefix('build-'))).toBe(false)
+  })
+
+  it('never gives two job IDs the same segment', () => {
+    const ids = ['build', 'build-', '-build', 'build_', 'Build', 'a'.repeat(64), 'a'.repeat(65), 'a'.repeat(66)]
+    const scopes = new Set(ids.map(id => fallbackKeyScope('norust', id)))
+    expect(scopes.size).toBe(ids.length)
+  })
+
+  it('replaces a name that is not a job ID, or is too long, with a digest', () => {
+    expect(fallbackKeyScope('norust', 'unit tests, linux')).toMatch(/^norust-job-\.[0-9a-f]{16}\.$/)
+    expect(fallbackKeyScope('norust', 'a'.repeat(65))).toMatch(/^norust-job-\.[0-9a-f]{16}\.$/)
+    expect(fallbackKeyScope('norust', 'a'.repeat(64))).toBe(`norust-job-${'a'.repeat(64)}.`)
   })
 })
 

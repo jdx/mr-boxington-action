@@ -276,7 +276,7 @@ jobs:
         run: |
           test "$VOLUME_FALLBACK" = true
           case "$PRIMARY_KEY" in
-            *-volume-dir-rust-*-job-volume-fallback-save-deps-*) ;;
+            *-volume-dir-rust-*-job-volume-fallback-save.-deps-*) ;;
             *) echo "unexpected fallback key $PRIMARY_KEY"; exit 1 ;;
           esac
           test "$(mbx cache dir)" = "$HOME/.cache/mbx/actions"
@@ -332,7 +332,7 @@ jobs:
           # it restores is the saving job's, found through the compiler's
           # restore key.
           case "$PRIMARY_KEY" in
-            *-volume-dir-rust-*-job-volume-fallback-restore-deps-*) ;;
+            *-volume-dir-rust-*-job-volume-fallback-restore.-deps-*) ;;
             *) echo "unexpected fallback key $PRIMARY_KEY"; exit 1 ;;
           esac
           MBX_STATS_REPORT="$RUNNER_TEMP/mbx-stats.json" mbx build --locked --manifest-path .github/e2e/fixture/Cargo.toml
