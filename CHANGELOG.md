@@ -1,6 +1,13 @@
 # Changelog
 
 ---
+## [1.10.0](https://github.com/jdx/mr-boxington-action/compare/v1.9.0..v1.10.0) - 2026-12-08
+
+### 🚀 Features
+
+- **(local)** fill an empty cache volume from the GitHub Actions cache (#137) by [@jdx](https://github.com/jdx) in [#137](https://github.com/jdx/mr-boxington-action/pull/137)
+
+---
 ## [1.9.0](https://github.com/jdx/mr-boxington-action/compare/v1.8.1..v1.9.0) - 2026-12-07
 
 ### 🚀 Features
