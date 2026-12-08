@@ -87,7 +87,8 @@ export function githubTokenValue(input: string, env: NodeJS.ProcessEnv = process
   return env.GITHUB_TOKEN || input
 }
 
-export function requireGithubCacheRuntime(env: NodeJS.ProcessEnv = process.env): void {
+/** The GitHub Actions cache runtime variables this step lacks; empty when it has them all. */
+function missingGithubCacheRuntime(env: NodeJS.ProcessEnv): string[] {
   const missing: string[] = []
   if (!env.ACTIONS_RUNTIME_TOKEN) missing.push('ACTIONS_RUNTIME_TOKEN')
   if (env.ACTIONS_CACHE_SERVICE_V2) {
@@ -95,6 +96,16 @@ export function requireGithubCacheRuntime(env: NodeJS.ProcessEnv = process.env):
   } else if (!env.ACTIONS_CACHE_URL && !env.ACTIONS_RESULTS_URL) {
     missing.push('ACTIONS_CACHE_URL or ACTIONS_RESULTS_URL')
   }
+  return missing
+}
+
+/** Whether this step can reach the GitHub Actions cache; `requireGithubCacheRuntime` without the error. */
+export function hasGithubCacheRuntime(env: NodeJS.ProcessEnv = process.env): boolean {
+  return missingGithubCacheRuntime(env).length === 0
+}
+
+export function requireGithubCacheRuntime(env: NodeJS.ProcessEnv = process.env): void {
+  const missing = missingGithubCacheRuntime(env)
   if (missing.length === 0) return
 
   throw new Error(
@@ -518,14 +529,21 @@ export function supportsDirectoryBundle(version: string): boolean {
  * formats can restore each other. `objects` keeps the bare generation because
  * that is the key space its entries were saved under before `target` became
  * the default; a directory bundle is a third payload and takes its own.
+ *
+ * A local backend's empty-volume fallback saves `objects` entries keyed on
+ * dependencies rather than the commit, and they hold whatever that job built,
+ * so `volume` gives them a key space of their own that a GitHub backend job
+ * never restores and never saves over.
  */
 export function githubCacheGeneration(
   generation: string,
   mode: GithubCacheMode,
-  bundle: BundleForm = 'tar'
+  bundle: BundleForm = 'tar',
+  volume = false
 ): string {
   if (mode !== 'objects') return `${generation}-${mode}`
-  return bundle === 'directory' ? `${generation}-dir` : generation
+  const base = volume ? `${generation}-volume` : generation
+  return bundle === 'directory' ? `${base}-dir` : base
 }
 
 /** The export error that means a job completed without running an mbx build. */

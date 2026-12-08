@@ -21,6 +21,92 @@ The local backend installs or reuses mbx and leaves its store on the filesystem 
 configuring a remote transport or an upload/download phase. This is useful on
 persistent runners and with volume actions that mount mbx's cache directory.
 
+### Cache volumes
+
+A cache volume mounted over mbx's cache directory, such as Namespace's
+`nscloud-cache-action` with `path: ~/.cache/mbx`, can reach a job brand new and
+empty, and that job would compile everything from scratch. The local backend
+fills such a volume from the GitHub Actions cache instead:
+
+```yaml
+steps:
+  - uses: actions/checkout@v7
+  # A step that mounts a cache volume at ~/.cache/mbx goes here.
+  - uses: jdx/mr-boxington-action@v1
+    with:
+      backend: local
+  - run: mbx test --workspace
+```
+
+This happens only when all of these hold as the action starts:
+
+- mbx's cache directory (`MBX_CACHE_DIR`, by default `~/.cache/mbx` on Linux;
+  `mbx cache dir` prints its `actions` subdirectory) is on a different
+  filesystem from the home directory, or is itself a symbolic link. When the
+  directory does not exist yet, the filesystem of its nearest existing parent
+  is checked instead.
+- That directory is absent or holds no file. Directories alone do not count:
+  a new filesystem's `lost+found`, or what a job that failed before its build
+  left behind. A directory the step cannot read is left alone.
+- The step can reach the GitHub Actions cache. When it cannot, the action logs
+  one line saying so and behaves as plain `local`.
+
+The action then logs a line naming the directory, and the job runs like the
+GitHub backend with `github-cache-mode: objects`, against the volume: it
+restores a portable mbx objects bundle from the GitHub Actions cache (the
+entry for the job's key, or else the newest entry its restore keys match),
+imports it into the volume, removes the bundle, and sets
+`MBX_CACHE_EXPORT_GROUP` for the build. After a successful job, the post step
+exports the objects the job's `mbx` commands used and saves them under the
+GitHub backend's save rules: pushes to the default branch save, pull requests
+and other events save only with the `save-on-*` inputs, and fork pull requests
+never save. The exported bundle is removed from the volume afterwards, whether
+or not it was saved. `github-cache-mode` is ignored here, and no other mbx
+setting is changed.
+
+The entry's key follows the GitHub backend's scheme (`cache-key`,
+`cache-key-suffix`, `restore-keys`, `cache-generation` and `toolchain` apply),
+with three differences. A generated key's generation carries `-volume`, so
+these entries never mix with those of a `backend: github` job; a `cache-key`
+is used as it is written, so do not give one job of each kind the same one. The key names the job (its ID
+in the workflow, after the toolchain), so a build job and a test job each save
+their own entry; a job with no entry of its own restores the newest one another
+job saved with the same compiler. And without `cache-key` the key ends in a
+digest of the workspace's Cargo manifests, lock file, Cargo and toolchain
+configuration and build environment instead of the commit. An entry is
+therefore saved once per job and set of dependencies, and a job that restores
+it exactly saves nothing. Matrix legs of one job on the same platform share an
+entry; give legs that build different things a different `cache-key-suffix`.
+When a job builds with a toolchain other than the default, name it in
+`toolchain` so its entry is not offered to jobs on another compiler. The
+`working-directory` input names the workspace the digest is read from.
+
+The fallback never fails a job that plain `local` would pass. A failure
+before the restore leaves the job as plain `local`, with a warning. A failed
+restore or `mbx cache import`, or a failure in the post step's export, save or
+cleanup, is a warning too, and the build goes on from whatever is in the
+store.
+
+A job whose volume already holds a file never touches the GitHub Actions
+cache. To leave an empty volume empty, set `empty-volume-fallback: false`.
+
+Three limits follow from this:
+
+- The first entry for a job and a set of dependencies is saved only by a job that itself
+  started on an empty volume and is allowed to save, which by default means a
+  push to the default branch. Jobs whose volume is already warm never upload
+  anything, so until such a job runs, an empty volume finds nothing to
+  restore.
+- A runner whose mbx cache directory is on another filesystem than the home
+  directory for any other reason, such as a second disk or a tmpfs, gets the
+  fallback too whenever that directory starts empty. Set
+  `empty-volume-fallback: false` on such runners to keep plain `local`.
+- A volume smaller than mbx's minimum free space (`gc.min_free_size`, 10% of
+  the disk and at least 5 GiB) always counts as short of space, so mbx's
+  automatic cleanup removes what a build just stored and the post step has
+  nothing to export; it warns and saves no entry. Use a larger volume, or set
+  `MBX_GC_MIN_FREE_SIZE` for the job.
+
 ## GitHub Actions cache
 
 ```yaml
@@ -422,6 +508,7 @@ aliases for `remote-url` and `remote-mode`.
 | `backend`                   | `github`              | `local`, `github`, or `remote`                                                 |
 | `version`                   |                       | mbx release version, or `latest`; when omitted, prefer `mbx` from `PATH`       |
 | `github-token`              | `${{ github.token }}` | Token used when `GITHUB_TOKEN` is not exported                                 |
+| `empty-volume-fallback`     | `true`                | `local` backend: fill an empty mounted cache volume from the GitHub Actions cache |
 | `cache-generation`          | `v1`                  | Generated GitHub cache key generation                                          |
 | `github-cache-mode`         | `target`              | GitHub payload: warm Cargo `target` tree or portable mbx `objects`             |
 | `isolate-objects-cache`     | `false`               | Put GitHub `objects` mode in a private `RUNNER_TEMP` store and save its bundle |
@@ -627,6 +714,7 @@ every job.
 - `cache-primary-key` — key used by the GitHub backend.
 - `cache-save-eligible` — `true` when the GitHub backend may attempt a save after a successful job.
 - `cache-save-reason` — why the GitHub backend may or may not save.
+- `volume-fallback` — `true` when the local backend found mbx's cache directory on an empty mounted volume and used the GitHub Actions cache for it (see [Cache volumes](#cache-volumes)), otherwise `false`. The `cache-*` outputs are set in such a job as in the GitHub backend's `objects` mode.
 
 ## License
 
