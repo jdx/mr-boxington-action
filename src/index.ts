@@ -127,6 +127,12 @@ import {
   restoreArchiveInMemory
 } from './archive-in-memory.js'
 import {
+  defaultPrefetchDependencies,
+  discardPrefetch,
+  restoreFromPrefetch,
+  startIncrementalPrefetch
+} from './incremental-prefetch.js'
+import {
   cacheArchiveBytes,
   type CacheRequest,
   defaultArchiveSizeDependencies
@@ -1001,6 +1007,24 @@ async function runCacheBackend(setup: CacheBackendSetup): Promise<void> {
         ? {paths: cachePaths, key: primaryKey, restoreKeys}
         : {paths: cachePaths, key}
     )
+  // The state's own entry is downloaded beside the large one when it will be
+  // asked for, so its download does not wait for the large extraction.
+  const mbxCache = targetSettings?.cacheDirectory
+  const prefetchDeps = defaultPrefetchDependencies(
+    message => core.info(message),
+    message => core.debug(message),
+    process.env.RUNNER_TEMP || tmpdir()
+  )
+  const prefetch =
+    mbxCache &&
+    !directoryHasEntries(incrementalDirectory(mbxCache)) &&
+    !(selective && selective.selection.rebuilt === 0)
+      ? startIncrementalPrefetch(
+          {paths: cachePaths, key: primaryKey, restoreKeys},
+          {paths: [incrementalDirectory(mbxCache)], revision: incrementalRevision},
+          prefetchDeps
+        )
+      : undefined
   let restoredKey: string | undefined
   try {
     if (selective) {
@@ -1023,6 +1047,7 @@ async function runCacheBackend(setup: CacheBackendSetup): Promise<void> {
       restoredKey = await restoreEntry()
     }
     if (restoredKey && targetSettings?.cacheDirectory) {
+      const largeKey = restoredKey
       const incrementalRestore = await restoreIncrementalEntry({
         mbxCache: targetSettings.cacheDirectory,
         restoredKey,
@@ -1030,7 +1055,12 @@ async function runCacheBackend(setup: CacheBackendSetup): Promise<void> {
         targetDirectory,
         selective,
         env: process.env,
-        restore: (paths, key, keys) => restoreCached({paths, key, restoreKeys: keys}),
+        restore: async (paths, key, keys) =>
+          (await restoreFromPrefetch(
+            prefetch,
+            {largeKey, key, restoreKeys: keys},
+            prefetchDeps
+          )) ?? restoreCached({paths, key, restoreKeys: keys}),
         info: message => core.info(message),
         warn: message => core.warning(message)
       })
@@ -1052,6 +1082,7 @@ async function runCacheBackend(setup: CacheBackendSetup): Promise<void> {
       }
     }
   } finally {
+    await discardPrefetch(prefetch, prefetchDeps)
     if (memoryDirectory) {
       if (warm) await warm.catch(() => undefined)
       await removeArchiveMemoryDirectory(memoryDirectory, archiveDeps)
