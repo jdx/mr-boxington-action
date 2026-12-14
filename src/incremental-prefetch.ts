@@ -1,14 +1,18 @@
 /**
- * Downloads the incremental state's entry while the large entry restores.
+ * Downloads the incremental state's entry while the large entry extracts.
  *
  * The state's key is derived from the key the large entry was restored as
  * (see `incremental-entry.ts`), so it used to be looked up only once the large
  * entry was down and extracted, and its download waited for that extraction.
  * The cache service names the entry a set of keys would restore before
- * anything is downloaded, so the state's entry can be found and downloaded
- * from the start. Only the download is moved: the state is extracted where it
- * always was, after the large entry, through the same `tar` and with the same
- * selective wrapper on `PATH`.
+ * anything is downloaded, so the state's entry is found from the start, and
+ * its download starts as soon as the large entry's archive is fully
+ * downloaded. Started any earlier, the two downloads share the runner's
+ * bandwidth and the state's archive is written to disk while the large entry
+ * extracts there, which slowed the large entry by as much as was saved. The
+ * archive goes to memory when it fits beside the large one. Only the download
+ * is moved: the state is extracted where it always was, after the large
+ * entry, through the same `tar` and with the same selective wrapper on `PATH`.
  *
  * A prefetched archive is used only when it is still the entry the ordinary
  * restore would pick: the large entry was restored as the key the early lookup
@@ -36,8 +40,14 @@ import {
 import {internalCacheTwirpClient} from '../node_modules/@actions/cache/lib/internal/shared/cacheTwirpClient.js'
 import {extractTar} from '../node_modules/@actions/cache/lib/internal/tar.js'
 import {BlockBlobClient} from '@azure/storage-blob'
-import {mkdtemp, open, rm, stat} from 'node:fs/promises'
+import {mkdtemp, open, readdir, rm, stat} from 'node:fs/promises'
 import path from 'node:path'
+import {setTimeout as sleep} from 'node:timers/promises'
+import {
+  type ArchiveInMemoryDependencies,
+  MEMORY_ROOT,
+  whyNotInMemory
+} from './archive-in-memory.js'
 import type {CacheRequest} from './archive-size.js'
 import {incrementalRestoreKeys} from './incremental-entry.js'
 
@@ -46,6 +56,12 @@ export const LOOKUP_TIMEOUT_MS = 10_000
 
 /** The archive is downloaded in pieces of this size, as `@actions/cache` does. */
 const SEGMENT_BYTES = 128 * 1024 * 1024
+
+/** How often the large entry's download is checked on. */
+const WATCH_INTERVAL_MS = 200
+
+/** The directory `@actions/cache` makes for each archive it downloads. */
+const ARCHIVE_DIRECTORY = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 /** `@actions/cache`'s defaults for a download from Azure. */
 const DOWNLOAD_CONCURRENCY = 8
@@ -65,8 +81,18 @@ export interface PrefetchDependencies {
   /** The entry a restore with `request` would download, or undefined on a miss. */
   lookup: (request: CacheRequest) => Promise<CacheEntry | undefined>
   lookupTimeoutMs: number
-  /** Makes a private directory below `RUNNER_TEMP` for the archive. */
-  makeDirectory: () => Promise<string>
+  /** The size in bytes of the entry at `url`, or undefined when it cannot be told. */
+  entryBytes: (url: string, signal: AbortSignal) => Promise<number | undefined>
+  /**
+   * Settles once the large entry's archive, `bytes` long, is fully downloaded.
+   * Rejects when `signal` is aborted.
+   */
+  largeDownloaded: (bytes: number, signal: AbortSignal) => Promise<void>
+  /**
+   * Makes a private directory for an archive of `bytes`: in memory when it
+   * fits there, else below `RUNNER_TEMP`.
+   */
+  makeDirectory: (bytes: number | undefined) => Promise<string>
   /** The archive's file name, which says how it is compressed. */
   archiveName: () => Promise<string>
   /** Downloads `url` to `archivePath`; writes nothing more once `signal` is aborted. */
@@ -121,11 +147,61 @@ export async function downloadBlob(
   }
 }
 
+/** Whether the blob at `url` is one this module may download. */
+function inAzure(url: string): boolean {
+  return new URL(url).hostname.endsWith('.blob.core.windows.net')
+}
+
+/**
+ * Settles once a directory `@actions/cache` made in one of `directories`
+ * holds `name` at `bytes` long: it writes the archive in order and only
+ * extracts it once the whole of it is written. Rejects when `signal` is
+ * aborted.
+ */
+export async function waitForArchive(
+  directories: string[],
+  name: string,
+  bytes: number,
+  signal: AbortSignal,
+  intervalMs = WATCH_INTERVAL_MS
+): Promise<void> {
+  for (;;) {
+    signal.throwIfAborted()
+    for (const directory of directories) {
+      let entries: string[]
+      try {
+        entries = await readdir(directory)
+      } catch {
+        continue
+      }
+      for (const entry of entries) {
+        if (!ARCHIVE_DIRECTORY.test(entry)) continue
+        try {
+          if ((await stat(path.join(directory, entry, name))).size === bytes) return
+        } catch {
+          // Not made yet, or already removed.
+        }
+      }
+    }
+    await sleep(intervalMs, undefined, {signal})
+  }
+}
+
+export interface PrefetchPlaces {
+  /** Where the state's archive goes when it is not kept in memory. */
+  tempDirectory: string
+  /** Where `@actions/cache` may download the large entry's archive. */
+  largeDirectories: string[]
+  /** Set when the large entry's archive is downloaded to memory, so the state's may be too. */
+  memory?: ArchiveInMemoryDependencies
+}
+
 export function defaultPrefetchDependencies(
   info: (message: string) => void,
   debug: (message: string) => void,
-  tempDirectory: string
+  places: PrefetchPlaces
 ): PrefetchDependencies {
+  const archiveName = async (): Promise<string> => getCacheFileName(await getCompressionMethod())
   return {
     readable: () => isCacheReadable(getCacheMode()),
     serviceVersion: getCacheServiceVersion,
@@ -142,13 +218,37 @@ export function defaultPrefetchDependencies(
         : undefined
     },
     lookupTimeoutMs: LOOKUP_TIMEOUT_MS,
-    makeDirectory: () => mkdtemp(path.join(tempDirectory, 'mbx-incremental-')),
-    archiveName: async () => getCacheFileName(await getCompressionMethod()),
+    entryBytes: async (url, signal) => {
+      if (!inAzure(url)) return undefined
+      const client = new BlockBlobClient(url, undefined, {
+        retryOptions: {tryTimeoutInMs: TRY_TIMEOUT_MS}
+      })
+      return (await client.getProperties({abortSignal: signal})).contentLength
+    },
+    largeDownloaded: async (bytes, signal) =>
+      waitForArchive(places.largeDirectories, await archiveName(), bytes, signal),
+    makeDirectory: async bytes => {
+      // Of unknown size, the archive might not fit below a cgroup limit.
+      if (places.memory && bytes === undefined) {
+        debug("The incremental state's archive goes to disk: its size is not known")
+      } else if (places.memory) {
+        const reason = await whyNotInMemory(MEMORY_ROOT, bytes, places.memory)
+        if (!reason) {
+          try {
+            return await mkdtemp(path.join(MEMORY_ROOT, 'mbx-incremental-'))
+          } catch (error) {
+            debug(`Could not make a directory in ${MEMORY_ROOT}: ${message(error)}`)
+          }
+        } else {
+          debug(`The incremental state's archive goes to disk: ${reason}`)
+        }
+      }
+      return mkdtemp(path.join(places.tempDirectory, 'mbx-incremental-'))
+    },
+    archiveName,
     download: async (url, archivePath, signal) => {
       // The v2 service keeps entries in Azure; anything else is left to `restoreCache`.
-      if (!new URL(url).hostname.endsWith('.blob.core.windows.net')) {
-        throw new Error('the entry is not in Azure storage')
-      }
+      if (!inAzure(url)) throw new Error('the entry is not in Azure storage')
       await downloadBlob(url, archivePath, signal)
     },
     extract: async archivePath => extractTar(archivePath, await getCompressionMethod()),
@@ -182,6 +282,12 @@ export interface IncrementalPrefetch {
   readonly fetched: Promise<Fetched | undefined>
   /** Stops the download; nothing is written after this. */
   cancel: () => void
+  /**
+   * Says the large entry is restored, so the download starts now if it was
+   * still waiting for the large entry's: the watch for that download can miss
+   * it, as when the archive was downloaded somewhere it does not look.
+   */
+  release: () => void
   /** Whether `restoreFromPrefetch` has run, or the prefetch was discarded. */
   used: boolean
 }
@@ -222,7 +328,14 @@ export function startIncrementalPrefetch(
 ): IncrementalPrefetch | undefined {
   if (!deps.readable() || deps.serviceVersion() !== 'v2') return undefined
   const abort = new AbortController()
-  const locate = async (): Promise<{found: Found; url: string} | undefined> => {
+  let release: () => void = () => undefined
+  const released = new Promise<void>(resolve => (release = resolve))
+  const cancelled = new Promise<void>(resolve =>
+    abort.signal.addEventListener('abort', () => resolve(), {once: true})
+  )
+  const locate = async (): Promise<
+    {found: Found; url: string; largeBytes: number; bytes: number | undefined} | undefined
+  > => {
     try {
       const largeEntry = await within(deps.lookup(large), deps.lookupTimeoutMs, abort.signal)
       if (!largeEntry) return undefined
@@ -232,9 +345,21 @@ export function startIncrementalPrefetch(
       abort.signal.throwIfAborted()
       const entry = await within(deps.lookup(request), deps.lookupTimeoutMs, abort.signal)
       if (!entry) return undefined
+      // Without the large archive's size there is no telling when it is down.
+      const [largeBytes, bytes] = await within(
+        Promise.all([
+          deps.entryBytes(largeEntry.url, abort.signal),
+          deps.entryBytes(entry.url, abort.signal).catch(() => undefined)
+        ]),
+        deps.lookupTimeoutMs,
+        abort.signal
+      )
+      if (largeBytes === undefined) throw new Error("the cache archive's size is not known")
       return {
         found: {largeKey: largeEntry.matchedKey, request, matchedKey: entry.matchedKey},
-        url: entry.url
+        url: entry.url,
+        largeBytes,
+        bytes
       }
     } catch (error) {
       if (abort.signal.aborted) return undefined
@@ -243,15 +368,33 @@ export function startIncrementalPrefetch(
     }
   }
   const located = locate()
+  /** Waits for the large entry's download, or for the restore to say it is in. */
+  const largeDownloaded = async (bytes: number): Promise<void> => {
+    const watch = new AbortController()
+    const stop = (): void => watch.abort()
+    abort.signal.addEventListener('abort', stop, {once: true})
+    void released.then(stop)
+    try {
+      // A watch that fails for any other reason leaves it to the restore.
+      await deps
+        .largeDownloaded(bytes, watch.signal)
+        .catch(() => (watch.signal.aborted ? undefined : Promise.race([released, cancelled])))
+    } finally {
+      abort.signal.removeEventListener('abort', stop)
+      watch.abort()
+    }
+  }
   const fetch = async (): Promise<Fetched | undefined> => {
     const entry = await located
     if (!entry || abort.signal.aborted) return undefined
     let directory: string | undefined
     try {
-      directory = await deps.makeDirectory()
+      await largeDownloaded(entry.largeBytes)
+      abort.signal.throwIfAborted()
+      directory = await deps.makeDirectory(entry.bytes)
       const archive = path.join(directory, await deps.archiveName())
       abort.signal.throwIfAborted()
-      deps.info(`Downloading the incremental state ${entry.found.matchedKey} beside the cache`)
+      deps.info(`Downloading the incremental state ${entry.found.matchedKey} to ${directory}`)
       await deps.download(entry.url, archive, abort.signal)
       abort.signal.throwIfAborted()
       return {directory, archive}
@@ -267,6 +410,7 @@ export function startIncrementalPrefetch(
     found: located.then(entry => entry?.found),
     fetched: fetch(),
     cancel: () => abort.abort(),
+    release: () => release(),
     used: false
   }
 }
@@ -291,6 +435,8 @@ export async function restoreFromPrefetch(
 ): Promise<string | undefined> {
   if (!prefetch || prefetch.used) return undefined
   prefetch.used = true
+  // The large entry is restored, so its download is certainly over.
+  prefetch.release()
   const skip = (reason: string): undefined => {
     prefetch.cancel()
     deps.debug(`Not using the incremental state downloaded ahead: ${reason}`)

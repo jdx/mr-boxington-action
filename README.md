@@ -153,8 +153,9 @@ stay fresh while the large entry does not (see
 the cache restores the newest such entry after the large entry, and so does a
 job that only restores, unless `selective-restore` finds that its build will
 rebuild no workspace unit; that job does not download it. Its download starts
-beside the large entry's and only its extraction waits for the large entry. GitHub evicts entries
-separately, and fewer jobs read this one. When it is missing, the workspace
+once the large entry's archive is downloaded, while that archive extracts, and
+goes to memory when it fits there. GitHub evicts entries separately, and fewer
+jobs read this one. When it is missing, the workspace
 crates a job compiles are compiled from scratch and nothing else changes.
 Entries saved by earlier versions of the action hold the state inside the large
 entry, or under the cache key followed by `-incremental`, and are restored as

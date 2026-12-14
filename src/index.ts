@@ -1007,13 +1007,22 @@ async function runCacheBackend(setup: CacheBackendSetup): Promise<void> {
         ? {paths: cachePaths, key: primaryKey, restoreKeys}
         : {paths: cachePaths, key}
     )
-  // The state's own entry is downloaded beside the large one when it will be
-  // asked for, so its download does not wait for the large extraction.
+  // The state's own entry is downloaded while the large one extracts when it
+  // will be asked for, so its download does not wait for that extraction.
   const mbxCache = targetSettings?.cacheDirectory
+  // Where `@actions/cache` puts the large archive: the memory directory, or
+  // `RUNNER_TEMP` when it goes to disk. Unwatched, the restore's end starts it.
+  const runnerTemp = process.env.RUNNER_TEMP
   const prefetchDeps = defaultPrefetchDependencies(
     message => core.info(message),
     message => core.debug(message),
-    process.env.RUNNER_TEMP || tmpdir()
+    {
+      tempDirectory: runnerTemp || tmpdir(),
+      largeDirectories: [memoryDirectory, runnerTemp].filter(
+        (directory): directory is string => !!directory
+      ),
+      memory: memoryDirectory ? archiveDeps : undefined
+    }
   )
   const prefetch =
     mbxCache &&
