@@ -152,7 +152,8 @@ stay fresh while the large entry does not (see
 [how often the cache is saved](#how-often-the-cache-is-saved)). A job that saves
 the cache restores the newest such entry after the large entry, and so does a
 job that only restores, unless `selective-restore` finds that its build will
-rebuild no workspace unit; that job does not download it. GitHub evicts entries
+rebuild no workspace unit; that job does not download it. Its download starts
+beside the large entry's and only its extraction waits for the large entry. GitHub evicts entries
 separately, and fewer jobs read this one. When it is missing, the workspace
 crates a job compiles are compiled from scratch and nothing else changes.
 Entries saved by earlier versions of the action hold the state inside the large
