@@ -171,7 +171,7 @@ async function withRunnerTemp<T>(
  * far less in a container, so free memory alone does not show that it does.
  * An archive of unknown size needs `MIN_AVAILABLE_KB` free there.
  */
-async function whyNotInMemory(
+export async function whyNotInMemory(
   directory: string,
   archiveBytes: number | undefined,
   deps: ArchiveInMemoryDependencies

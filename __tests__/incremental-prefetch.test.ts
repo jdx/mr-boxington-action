@@ -1,5 +1,5 @@
 import {createServer, type Server} from 'node:http'
-import {type FileHandle, mkdtemp, open, readFile, rm} from 'node:fs/promises'
+import {type FileHandle, mkdir, mkdtemp, open, readFile, rm, writeFile} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import path from 'node:path'
 import {afterEach, describe, expect, it, vi} from 'vitest'
@@ -10,7 +10,8 @@ import {
   downloadBlob,
   type PrefetchDependencies,
   restoreFromPrefetch,
-  startIncrementalPrefetch
+  startIncrementalPrefetch,
+  waitForArchive
 } from '../src/incremental-prefetch.js'
 
 const LARGE = {paths: ['target'], key: 'mbx-linux-deps-abc', restoreKeys: ['mbx-linux-deps-']}
@@ -18,6 +19,8 @@ const STATE = {paths: ['/cache/incremental'], revision: 'c0ffee'}
 const MATCHED = 'mbx-linux-deps-abc'
 const STATE_KEYS = incrementalRestoreKeys(MATCHED, STATE.revision)!
 const OLDER = `${MATCHED}-incremental-older`
+const LARGE_BYTES = 1_924_429_588
+const STATE_BYTES = 343_932_928
 
 function fakeDeps(
   entries: (request: {key: string}) => CacheEntry | undefined,
@@ -28,6 +31,10 @@ function fakeDeps(
     serviceVersion: () => 'v2',
     lookup: vi.fn(async request => entries(request)),
     lookupTimeoutMs: 1000,
+    entryBytes: vi.fn(async (url: string) =>
+      url === 'https://blob/large' ? LARGE_BYTES : STATE_BYTES
+    ),
+    largeDownloaded: vi.fn(async () => undefined),
     makeDirectory: vi.fn(async () => '/runner/temp/mbx-incremental-1'),
     archiveName: async () => 'cache.tzst',
     download: vi.fn(async () => undefined),
@@ -115,6 +122,7 @@ describe('incremental state prefetch', () => {
   it('is not used, and stops downloading, when the large entry was restored under another key', async () => {
     const deps = fakeDeps(BOTH, {download: hangingDownload()})
     const prefetch = startIncrementalPrefetch(LARGE, STATE, deps)
+    await vi.waitFor(() => expect(deps.download).toHaveBeenCalled())
     const newer = 'mbx-linux-deps-abd'
     const keys = incrementalRestoreKeys(newer, STATE.revision)!
     expect(
@@ -242,11 +250,143 @@ describe('incremental state prefetch', () => {
   it('does not wait for an unused download to finish before the step ends', async () => {
     const deps = fakeDeps(BOTH, {download: hangingDownload()})
     const prefetch = startIncrementalPrefetch(LARGE, STATE, deps)
-    await prefetch!.found
+    await vi.waitFor(() => expect(deps.download).toHaveBeenCalled())
     // As when the large entry carried the state and it was never asked for.
     await discardPrefetch(prefetch, deps)
     expect(deps.remove).toHaveBeenCalledWith('/runner/temp/mbx-incremental-1')
     expect(deps.debug).not.toHaveBeenCalledWith(expect.stringContaining('aborted'))
+  })
+})
+
+describe('incremental state prefetch timing', () => {
+  /** A watch for the large download that settles only when `done` is called. */
+  function heldWatch(): {watch: PrefetchDependencies['largeDownloaded']; done: () => void} {
+    let done: () => void = () => undefined
+    const over = new Promise<void>(resolve => (done = resolve))
+    const watch = vi.fn(
+      (_bytes: number, signal: AbortSignal) =>
+        new Promise<void>((resolve, reject) => {
+          void over.then(resolve)
+          signal.addEventListener('abort', () => reject(new Error('aborted')), {once: true})
+        })
+    )
+    return {watch, done: () => done()}
+  }
+
+  it("starts the download only once the large entry's archive is down", async () => {
+    const {watch, done} = heldWatch()
+    const deps = fakeDeps(BOTH, {largeDownloaded: watch})
+    const prefetch = startIncrementalPrefetch(LARGE, STATE, deps)
+    await prefetch!.found
+    await vi.waitFor(() => expect(watch).toHaveBeenCalledWith(LARGE_BYTES, expect.any(AbortSignal)))
+    expect(deps.makeDirectory).not.toHaveBeenCalled()
+    expect(deps.download).not.toHaveBeenCalled()
+    done()
+    await prefetch!.fetched
+    // The state's size decides whether its archive goes to memory.
+    expect(deps.makeDirectory).toHaveBeenCalledWith(STATE_BYTES)
+    expect(deps.download).toHaveBeenCalledTimes(1)
+  })
+
+  it('starts the download when the large entry is restored, if the watch never saw it', async () => {
+    const {watch} = heldWatch()
+    const deps = fakeDeps(BOTH, {largeDownloaded: watch})
+    const prefetch = startIncrementalPrefetch(LARGE, STATE, deps)
+    await vi.waitFor(() => expect(watch).toHaveBeenCalled())
+    expect(await restoreFromPrefetch(prefetch, ASKED, deps)).toBe(OLDER)
+    expect(deps.download).toHaveBeenCalledTimes(1)
+    // The watch is stopped.
+    expect(vi.mocked(watch).mock.calls[0]?.[1].aborted).toBe(true)
+  })
+
+  it('waits for the restore when the watch fails', async () => {
+    const deps = fakeDeps(BOTH, {
+      largeDownloaded: vi.fn(async () => {
+        throw new Error('EACCES')
+      })
+    })
+    const prefetch = startIncrementalPrefetch(LARGE, STATE, deps)
+    await prefetch!.found
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(deps.download).not.toHaveBeenCalled()
+    expect(await restoreFromPrefetch(prefetch, ASKED, deps)).toBe(OLDER)
+  })
+
+  it("downloads nothing ahead when the large archive's size cannot be told", async () => {
+    const deps = fakeDeps(BOTH, {
+      entryBytes: vi.fn(async (url: string) => (url === 'https://blob/large' ? undefined : 1))
+    })
+    const prefetch = startIncrementalPrefetch(LARGE, STATE, deps)
+    expect(await prefetch!.found).toBeUndefined()
+    expect(await restoreFromPrefetch(prefetch, ASKED, deps)).toBeUndefined()
+    expect(deps.download).not.toHaveBeenCalled()
+  })
+
+  it('goes ahead without the state archive\'s size', async () => {
+    const deps = fakeDeps(BOTH, {
+      entryBytes: vi.fn(async (url: string) => {
+        if (url === 'https://blob/large') return LARGE_BYTES
+        throw new Error('HTTP 403')
+      })
+    })
+    const prefetch = startIncrementalPrefetch(LARGE, STATE, deps)
+    expect(await restoreFromPrefetch(prefetch, ASKED, deps)).toBe(OLDER)
+    expect(deps.makeDirectory).toHaveBeenCalledWith(undefined)
+  })
+
+  it('does not wait for a held watch when the prefetch is discarded', async () => {
+    const {watch} = heldWatch()
+    const deps = fakeDeps(BOTH, {largeDownloaded: watch})
+    const prefetch = startIncrementalPrefetch(LARGE, STATE, deps)
+    await vi.waitFor(() => expect(watch).toHaveBeenCalled())
+    await discardPrefetch(prefetch, deps)
+    expect(deps.download).not.toHaveBeenCalled()
+    expect(deps.makeDirectory).not.toHaveBeenCalled()
+  })
+})
+
+describe('large archive watch', () => {
+  let root: string | undefined
+  afterEach(async () => {
+    if (root) await rm(root, {recursive: true, force: true})
+    root = undefined
+  })
+
+  const UUID = '0b8c6f0e-6d3a-4a52-9a43-2f1d5c7e9b10'
+
+  it("settles once an archive directory holds the whole archive, and not before", async () => {
+    root = await mkdtemp(path.join(tmpdir(), 'watch-'))
+    const other = await mkdtemp(path.join(tmpdir(), 'watch-other-'))
+    try {
+      // Our own state archive, full size, in a directory that is not one `@actions/cache` makes.
+      await mkdir(path.join(root, 'mbx-incremental-x'))
+      await writeFile(path.join(root, 'mbx-incremental-x', 'cache.tzst'), Buffer.alloc(100))
+      await mkdir(path.join(root, UUID))
+      await writeFile(path.join(root, UUID, 'cache.tzst'), Buffer.alloc(40))
+      let settled = false
+      const watching = waitForArchive(
+        ['/nonexistent-watch-dir', other, root],
+        'cache.tzst',
+        100,
+        new AbortController().signal,
+        5
+      ).then(() => (settled = true))
+      await new Promise(resolve => setTimeout(resolve, 50))
+      expect(settled).toBe(false)
+      await writeFile(path.join(root, UUID, 'cache.tzst'), Buffer.alloc(100))
+      await watching
+      expect(settled).toBe(true)
+    } finally {
+      await rm(other, {recursive: true, force: true})
+    }
+  })
+
+  it('stops when its signal is aborted', async () => {
+    root = await mkdtemp(path.join(tmpdir(), 'watch-'))
+    const abort = new AbortController()
+    const watching = waitForArchive([root], 'cache.tzst', 100, abort.signal, 5)
+    abort.abort()
+    await expect(watching).rejects.toThrow()
   })
 })
 
