@@ -228,7 +228,10 @@ export function defaultPrefetchDependencies(
     largeDownloaded: async (bytes, signal) =>
       waitForArchive(places.largeDirectories, await archiveName(), bytes, signal),
     makeDirectory: async bytes => {
-      if (places.memory) {
+      // Of unknown size, the archive might not fit below a cgroup limit.
+      if (places.memory && bytes === undefined) {
+        debug("The incremental state's archive goes to disk: its size is not known")
+      } else if (places.memory) {
         const reason = await whyNotInMemory(MEMORY_ROOT, bytes, places.memory)
         if (!reason) {
           try {

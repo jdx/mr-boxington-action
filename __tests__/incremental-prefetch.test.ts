@@ -6,6 +6,7 @@ import {afterEach, describe, expect, it, vi} from 'vitest'
 import {incrementalRestoreKeys} from '../src/incremental-entry.js'
 import {
   type CacheEntry,
+  defaultPrefetchDependencies,
   discardPrefetch,
   downloadBlob,
   type PrefetchDependencies,
@@ -342,6 +343,38 @@ describe('incremental state prefetch timing', () => {
     await discardPrefetch(prefetch, deps)
     expect(deps.download).not.toHaveBeenCalled()
     expect(deps.makeDirectory).not.toHaveBeenCalled()
+  })
+})
+
+describe('state archive placement', () => {
+  it('keeps an archive of unknown size on disk, even when memory looks free', async () => {
+    const temp = await mkdtemp(path.join(tmpdir(), 'placement-'))
+    try {
+      const freeBytes = vi.fn(async () => 64 * 1024 ** 3)
+      const deps = defaultPrefetchDependencies(vi.fn(), vi.fn(), {
+        tempDirectory: temp,
+        largeDirectories: [],
+        memory: {
+          platform: 'linux',
+          env: {},
+          readMeminfo: async () => 'MemAvailable: 67108864 kB\n',
+          readFile: async () => {
+            throw new Error('no cgroup')
+          },
+          mkdtemp: vi.fn(),
+          readdir: async () => [],
+          freeBytes,
+          remove: async () => undefined,
+          info: vi.fn(),
+          debug: vi.fn()
+        }
+      })
+      const directory = await deps.makeDirectory(undefined)
+      expect(path.dirname(directory)).toBe(temp)
+      expect(freeBytes).not.toHaveBeenCalled()
+    } finally {
+      await rm(temp, {recursive: true, force: true})
+    }
   })
 })
 
