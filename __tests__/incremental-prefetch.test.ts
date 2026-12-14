@@ -1,8 +1,13 @@
-import {describe, expect, it, vi} from 'vitest'
+import {createServer, type Server} from 'node:http'
+import {mkdtemp, readFile, rm} from 'node:fs/promises'
+import {tmpdir} from 'node:os'
+import path from 'node:path'
+import {afterEach, describe, expect, it, vi} from 'vitest'
 import {incrementalRestoreKeys} from '../src/incremental-entry.js'
 import {
   type CacheEntry,
   discardPrefetch,
+  downloadBlob,
   type PrefetchDependencies,
   restoreFromPrefetch,
   startIncrementalPrefetch
@@ -12,6 +17,7 @@ const LARGE = {paths: ['target'], key: 'mbx-linux-deps-abc', restoreKeys: ['mbx-
 const STATE = {paths: ['/cache/incremental'], revision: 'c0ffee'}
 const MATCHED = 'mbx-linux-deps-abc'
 const STATE_KEYS = incrementalRestoreKeys(MATCHED, STATE.revision)!
+const OLDER = `${MATCHED}-incremental-older`
 
 function fakeDeps(
   entries: (request: {key: string}) => CacheEntry | undefined,
@@ -21,6 +27,7 @@ function fakeDeps(
     readable: () => true,
     serviceVersion: () => 'v2',
     lookup: vi.fn(async request => entries(request)),
+    lookupTimeoutMs: 1000,
     makeDirectory: vi.fn(async () => '/runner/temp/mbx-incremental-1'),
     archiveName: async () => 'cache.tzst',
     download: vi.fn(async () => undefined),
@@ -38,10 +45,22 @@ const BOTH = (request: {key: string}): CacheEntry | undefined =>
   request.key === LARGE.key
     ? {matchedKey: MATCHED, url: 'https://blob/large'}
     : request.key === STATE_KEYS.key
-      ? {matchedKey: `${MATCHED}-incremental-older`, url: 'https://blob/state'}
+      ? {matchedKey: OLDER, url: 'https://blob/state'}
       : undefined
 
 const ASKED = {largeKey: MATCHED, key: STATE_KEYS.key, restoreKeys: STATE_KEYS.restoreKeys}
+
+/** A download that runs until it is cancelled, then rejects as the Azure client does. */
+function hangingDownload(): PrefetchDependencies['download'] {
+  return vi.fn(
+    (_url: string, _archive: string, signal: AbortSignal) =>
+      new Promise<void>((_, reject) => {
+        const aborted = (): void => reject(new Error('The operation was aborted.'))
+        if (signal.aborted) aborted()
+        else signal.addEventListener('abort', aborted)
+      })
+  )
+}
 
 describe('incremental state prefetch', () => {
   it('looks the state up under the key the large entry will restore as and downloads it', async () => {
@@ -57,15 +76,32 @@ describe('incremental state prefetch', () => {
     })
     expect(deps.download).toHaveBeenCalledWith(
       'https://blob/state',
-      '/runner/temp/mbx-incremental-1/cache.tzst'
+      '/runner/temp/mbx-incremental-1/cache.tzst',
+      expect.any(AbortSignal)
     )
   })
 
-  it('extracts the downloaded archive when the restore asks for the same entry', async () => {
+  it('extracts the downloaded archive when the keys still find the same entry', async () => {
     const deps = fakeDeps(BOTH)
     const prefetch = startIncrementalPrefetch(LARGE, STATE, deps)
-    expect(await restoreFromPrefetch(prefetch, ASKED, deps)).toBe(`${MATCHED}-incremental-older`)
+    expect(await restoreFromPrefetch(prefetch, ASKED, deps)).toBe(OLDER)
     expect(deps.extract).toHaveBeenCalledWith('/runner/temp/mbx-incremental-1/cache.tzst')
+    // Looked up again just before the extraction.
+    expect(deps.lookup).toHaveBeenCalledTimes(3)
+  })
+
+  it('restores the ordinary way when a newer state entry was saved in the meantime', async () => {
+    let newer = false
+    const deps = fakeDeps(request =>
+      newer && request.key === STATE_KEYS.key
+        ? {matchedKey: `${MATCHED}-incremental-newer`, url: 'https://blob/newer'}
+        : BOTH(request)
+    )
+    const prefetch = startIncrementalPrefetch(LARGE, STATE, deps)
+    await prefetch!.found
+    newer = true
+    expect(await restoreFromPrefetch(prefetch, ASKED, deps)).toBeUndefined()
+    expect(deps.extract).not.toHaveBeenCalled()
   })
 
   it('hands the archive out once, so a retry restores the ordinary way', async () => {
@@ -76,8 +112,8 @@ describe('incremental state prefetch', () => {
     expect(deps.extract).toHaveBeenCalledTimes(1)
   })
 
-  it('is not used when the large entry was restored under another key', async () => {
-    const deps = fakeDeps(BOTH)
+  it('is not used, and stops downloading, when the large entry was restored under another key', async () => {
+    const deps = fakeDeps(BOTH, {download: hangingDownload()})
     const prefetch = startIncrementalPrefetch(LARGE, STATE, deps)
     const newer = 'mbx-linux-deps-abd'
     const keys = incrementalRestoreKeys(newer, STATE.revision)!
@@ -88,7 +124,9 @@ describe('incremental state prefetch', () => {
         deps
       )
     ).toBeUndefined()
+    expect(await prefetch!.fetched).toBeUndefined()
     expect(deps.extract).not.toHaveBeenCalled()
+    expect(deps.remove).toHaveBeenCalledWith('/runner/temp/mbx-incremental-1')
   })
 
   it('downloads nothing when there is no state beside the large entry, or no large entry', async () => {
@@ -111,6 +149,17 @@ describe('incremental state prefetch', () => {
       expect(startIncrementalPrefetch(LARGE, STATE, deps)).toBeUndefined()
       expect(deps.lookup).not.toHaveBeenCalled()
     }
+  })
+
+  it('gives up on a lookup that does not answer in time', async () => {
+    const deps = fakeDeps(BOTH, {
+      lookup: vi.fn(() => new Promise<CacheEntry | undefined>(() => undefined)),
+      lookupTimeoutMs: 10
+    })
+    const prefetch = startIncrementalPrefetch(LARGE, STATE, deps)
+    expect(await prefetch!.found).toBeUndefined()
+    expect(await restoreFromPrefetch(prefetch, ASKED, deps)).toBeUndefined()
+    expect(deps.download).not.toHaveBeenCalled()
   })
 
   it('falls back to the ordinary restore when the download fails, and leaves no archive', async () => {
@@ -141,9 +190,92 @@ describe('incremental state prefetch', () => {
       const prefetch = startIncrementalPrefetch(LARGE, STATE, deps)
       if (use) await restoreFromPrefetch(prefetch, ASKED, deps)
       await discardPrefetch(prefetch, deps)
-      expect(deps.remove).toHaveBeenCalledWith('/runner/temp/mbx-incremental-1')
+      // Unused, the download may have been stopped before it made a directory.
+      expect(vi.mocked(deps.remove).mock.calls.length).toBe(
+        vi.mocked(deps.makeDirectory).mock.calls.length
+      )
+      if (use) expect(deps.remove).toHaveBeenCalledWith('/runner/temp/mbx-incremental-1')
       // Discarded, it is never handed out.
       expect(await restoreFromPrefetch(prefetch, ASKED, deps)).toBeUndefined()
     }
+  })
+
+  it('does not wait for an unused download to finish before the step ends', async () => {
+    const deps = fakeDeps(BOTH, {download: hangingDownload()})
+    const prefetch = startIncrementalPrefetch(LARGE, STATE, deps)
+    await prefetch!.found
+    // As when the large entry carried the state and it was never asked for.
+    await discardPrefetch(prefetch, deps)
+    expect(deps.remove).toHaveBeenCalledWith('/runner/temp/mbx-incremental-1')
+    expect(deps.debug).not.toHaveBeenCalledWith(expect.stringContaining('aborted'))
+  })
+})
+
+describe('blob download', () => {
+  let server: Server | undefined
+  let directory: string | undefined
+  afterEach(async () => {
+    server?.closeAllConnections()
+    await new Promise(resolve => server?.close(resolve) ?? resolve(undefined))
+    if (directory) await rm(directory, {recursive: true, force: true})
+    server = directory = undefined
+  })
+
+  /** Serves `body` as blob storage does, holding each range request for `delayMs`. */
+  async function serve(body: Buffer, delayMs = 0): Promise<{url: string; ranges: string[]}> {
+    const ranges: string[] = []
+    server = createServer((request, response) => {
+      const headers = {
+        'content-type': 'application/octet-stream',
+        'x-ms-blob-type': 'BlockBlob',
+        etag: '"0x8DD0000000000"',
+        'last-modified': new Date(0).toUTCString()
+      }
+      if (request.method === 'HEAD') {
+        response.writeHead(200, {...headers, 'content-length': body.length})
+        response.end()
+        return
+      }
+      const range = String(request.headers['x-ms-range'] ?? request.headers.range ?? '')
+      ranges.push(range)
+      const [, start, end] = /bytes=(\d+)-(\d*)/.exec(range) ?? ['', '0', '']
+      const slice = body.subarray(Number(start), end ? Number(end) + 1 : body.length)
+      setTimeout(() => {
+        response.writeHead(206, {
+          ...headers,
+          'content-length': slice.length,
+          'content-range': `bytes ${start}-${Number(start) + slice.length - 1}/${body.length}`
+        })
+        response.end(slice)
+      }, delayMs)
+    })
+    await new Promise<void>(resolve => server!.listen(0, '127.0.0.1', resolve))
+    const address = server.address()
+    if (!address || typeof address === 'string') throw new Error('no port')
+    return {url: `http://127.0.0.1:${address.port}/cache/entry?sig=x`, ranges}
+  }
+
+  it('writes the whole archive', async () => {
+    const body = Buffer.from(Array.from({length: 100_000}, (_, i) => i % 251))
+    const {url} = await serve(body)
+    directory = await mkdtemp(path.join(tmpdir(), 'prefetch-test-'))
+    const archive = path.join(directory, 'cache.tzst')
+    await downloadBlob(url, archive, new AbortController().signal)
+    expect(Buffer.compare(await readFile(archive), body)).toBe(0)
+  })
+
+  it('stops when cancelled and writes nothing after', async () => {
+    const body = Buffer.alloc(100_000, 7)
+    const {url, ranges} = await serve(body, 5_000)
+    directory = await mkdtemp(path.join(tmpdir(), 'prefetch-test-'))
+    const archive = path.join(directory, 'cache.tzst')
+    const abort = new AbortController()
+    const download = downloadBlob(url, archive, abort.signal)
+    await vi.waitFor(() => expect(ranges.length).toBeGreaterThan(0))
+    const started = Date.now()
+    abort.abort()
+    await expect(download).rejects.toThrow()
+    expect(Date.now() - started).toBeLessThan(2_000)
+    expect((await readFile(archive)).length).toBe(0)
   })
 })
