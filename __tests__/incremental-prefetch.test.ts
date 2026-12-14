@@ -200,6 +200,45 @@ describe('incremental state prefetch', () => {
     }
   })
 
+  it('does not wait for an unanswered lookup when the prefetch is not used', async () => {
+    for (const hangs of [LARGE.key, STATE_KEYS.key]) {
+      const deps = fakeDeps(BOTH, {
+        lookup: vi.fn(request =>
+          request.key === hangs
+            ? new Promise<CacheEntry | undefined>(() => undefined)
+            : Promise.resolve(BOTH(request))
+        ),
+        lookupTimeoutMs: 60_000
+      })
+      const prefetch = startIncrementalPrefetch(LARGE, STATE, deps)
+      await vi.waitFor(() =>
+        expect(deps.lookup).toHaveBeenLastCalledWith(expect.objectContaining({key: hangs}))
+      )
+      const started = Date.now()
+      await discardPrefetch(prefetch, deps)
+      expect(Date.now() - started).toBeLessThan(1_000)
+      expect(await prefetch!.found).toBeUndefined()
+      expect(deps.download).not.toHaveBeenCalled()
+      expect(deps.debug).not.toHaveBeenCalled()
+    }
+  })
+
+  it('does not look the state up once the prefetch is cancelled', async () => {
+    let answer: (entry: CacheEntry | undefined) => void = () => undefined
+    const deps = fakeDeps(BOTH, {
+      lookup: vi.fn(request =>
+        request.key === LARGE.key
+          ? new Promise<CacheEntry | undefined>(resolve => (answer = resolve))
+          : Promise.resolve(BOTH(request))
+      )
+    })
+    const prefetch = startIncrementalPrefetch(LARGE, STATE, deps)
+    prefetch!.cancel()
+    answer(BOTH(LARGE))
+    expect(await prefetch!.found).toBeUndefined()
+    expect(deps.lookup).toHaveBeenCalledTimes(1)
+  })
+
   it('does not wait for an unused download to finish before the step ends', async () => {
     const deps = fakeDeps(BOTH, {download: hangingDownload()})
     const prefetch = startIncrementalPrefetch(LARGE, STATE, deps)

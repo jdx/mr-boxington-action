@@ -190,18 +190,23 @@ function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-/** `promise`, or a rejection once `ms` have passed. */
-async function within<T>(promise: Promise<T>, ms: number): Promise<T> {
+/** `promise`, or a rejection once `ms` have passed or `signal` is aborted. */
+async function within<T>(promise: Promise<T>, ms: number, signal?: AbortSignal): Promise<T> {
   let timer: NodeJS.Timeout | undefined
+  let stop: (() => void) | undefined
   try {
+    signal?.throwIfAborted()
     return await Promise.race([
       promise,
       new Promise<never>((_, reject) => {
         timer = setTimeout(() => reject(new Error(`no answer in ${ms} ms`)), ms)
+        stop = () => reject(new Error('cancelled'))
+        signal?.addEventListener('abort', stop, {once: true})
       })
     ])
   } finally {
     clearTimeout(timer)
+    if (stop) signal?.removeEventListener('abort', stop)
   }
 }
 
@@ -219,18 +224,20 @@ export function startIncrementalPrefetch(
   const abort = new AbortController()
   const locate = async (): Promise<{found: Found; url: string} | undefined> => {
     try {
-      const largeEntry = await within(deps.lookup(large), deps.lookupTimeoutMs)
+      const largeEntry = await within(deps.lookup(large), deps.lookupTimeoutMs, abort.signal)
       if (!largeEntry) return undefined
       const keys = incrementalRestoreKeys(largeEntry.matchedKey, state.revision)
       if (!keys) return undefined
       const request = {paths: state.paths, key: keys.key, restoreKeys: keys.restoreKeys}
-      const entry = await within(deps.lookup(request), deps.lookupTimeoutMs)
+      abort.signal.throwIfAborted()
+      const entry = await within(deps.lookup(request), deps.lookupTimeoutMs, abort.signal)
       if (!entry) return undefined
       return {
         found: {largeKey: largeEntry.matchedKey, request, matchedKey: entry.matchedKey},
         url: entry.url
       }
     } catch (error) {
+      if (abort.signal.aborted) return undefined
       deps.debug(`Did not look the incremental state up ahead: ${message(error)}`)
       return undefined
     }
