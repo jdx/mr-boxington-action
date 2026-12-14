@@ -104,8 +104,17 @@ export async function downloadBlob(
           concurrency: DOWNLOAD_CONCURRENCY
         }
       )
-      signal.throwIfAborted()
-      await file.write(buffer)
+      // A write can succeed with fewer bytes than it was given.
+      for (let written = 0; written < buffer.length; ) {
+        signal.throwIfAborted()
+        const {bytesWritten} = await file.write(buffer, written, buffer.length - written)
+        if (bytesWritten === 0) throw new Error('the archive could not be written')
+        written += bytesWritten
+      }
+    }
+    const {size} = await file.stat()
+    if (size !== contentLength) {
+      throw new Error(`wrote ${size} of the archive's ${contentLength} bytes`)
     }
   } finally {
     await file.close()

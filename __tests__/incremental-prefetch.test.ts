@@ -1,5 +1,5 @@
 import {createServer, type Server} from 'node:http'
-import {mkdtemp, readFile, rm} from 'node:fs/promises'
+import {type FileHandle, mkdtemp, open, readFile, rm} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import path from 'node:path'
 import {afterEach, describe, expect, it, vi} from 'vitest'
@@ -262,6 +262,44 @@ describe('blob download', () => {
     const archive = path.join(directory, 'cache.tzst')
     await downloadBlob(url, archive, new AbortController().signal)
     expect(Buffer.compare(await readFile(archive), body)).toBe(0)
+  })
+
+  it('finishes a write the file system took only part of, and fails one it took none of', async () => {
+    const body = Buffer.from(Array.from({length: 10_000}, (_, i) => i % 251))
+    const {url} = await serve(body)
+    directory = await mkdtemp(path.join(tmpdir(), 'prefetch-test-'))
+    const probe = await open(path.join(directory, 'probe'), 'w')
+    const prototype = Object.getPrototypeOf(probe) as FileHandle
+    await probe.close()
+    const write = prototype.write
+    type Write = (buffer: Buffer, offset: number, length: number) => Promise<{bytesWritten: number}>
+    for (const [cap, outcome] of [
+      [1_000, 'complete'],
+      [0, 'fails']
+    ] as const) {
+      const spy = vi.spyOn(prototype, 'write').mockImplementation(function (
+        this: FileHandle,
+        buffer: Buffer,
+        offset: number,
+        length: number
+      ) {
+        if (cap === 0) return Promise.resolve({bytesWritten: 0, buffer})
+        return (write as unknown as Write).call(this, buffer, offset, Math.min(length, cap))
+      } as unknown as FileHandle['write'])
+      const archive = path.join(directory, `cache-${cap}.tzst`)
+      try {
+        const download = downloadBlob(url, archive, new AbortController().signal)
+        if (outcome === 'fails') {
+          await expect(download).rejects.toThrow('could not be written')
+        } else {
+          await download
+          expect(Buffer.compare(await readFile(archive), body)).toBe(0)
+          expect(spy.mock.calls.length).toBeGreaterThanOrEqual(10)
+        }
+      } finally {
+        spy.mockRestore()
+      }
+    }
   })
 
   it('stops when cancelled and writes nothing after', async () => {
