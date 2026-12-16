@@ -1,6 +1,14 @@
 # Changelog
 
 ---
+## [1.10.1](https://github.com/jdx/mr-boxington-action/compare/v1.10.0..v1.10.1) - 2026-12-14
+
+### ⚡ Performance
+
+- **(cache)** download the incremental state while the target tree restores (#141) by [@jdx](https://github.com/jdx) in [#141](https://github.com/jdx/mr-boxington-action/pull/141)
+- **(cache)** download the incremental state while the target tree extracts, in memory when it fits (#143) by [@jdx](https://github.com/jdx) in [#143](https://github.com/jdx/mr-boxington-action/pull/143)
+
+---
 ## [1.10.0](https://github.com/jdx/mr-boxington-action/compare/v1.9.0..v1.10.0) - 2026-12-08
 
 ### 🚀 Features
