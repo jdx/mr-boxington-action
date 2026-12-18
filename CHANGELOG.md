@@ -1,7 +1,16 @@
 # Changelog
 
 ---
-## [1.10.1](https://github.com/jdx/mr-boxington-action/compare/v1.10.0..v1.10.1) - 2026-12-14
+## [1.10.2](https://github.com/jdx/mr-boxington-action/compare/v1.10.1..v1.10.2) - 2026-12-18
+
+### ⚙️ Miscellaneous Tasks
+
+- replace jactionlint with arbitre (#148) by [@jdx](https://github.com/jdx) in [#148](https://github.com/jdx/mr-boxington-action/pull/148)
+- use the hk arbitre builtin (#150) by [@jdx](https://github.com/jdx) in [#150](https://github.com/jdx/mr-boxington-action/pull/150)
+- set minimum_release_age = "0s" for communique, hk, arbitre (#151) by [@jdx](https://github.com/jdx) in [#151](https://github.com/jdx/mr-boxington-action/pull/151)
+
+---
+## [1.10.1](https://github.com/jdx/mr-boxington-action/compare/v1.10.0..v1.10.1) - 2026-12-16
 
 ### ⚡ Performance
 
