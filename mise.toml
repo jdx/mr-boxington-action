@@ -2,10 +2,10 @@
 run = "./scripts/release-plz.sh"
 
 [tools]
-communique = "latest"
+communique = { version = "latest", minimum_release_age = "0s" }
 gh = "latest"
 git-cliff = "latest"
-hk = "latest"
-arbitre = "latest"
+hk = { version = "latest", minimum_release_age = "0s" }
+arbitre = { version = "latest", minimum_release_age = "0s" }
 node = "24"
 pkl = "latest"
