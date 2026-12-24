@@ -48,7 +48,7 @@ if [[ -n "$latest_release_version" && "$current_version" == "$latest_release_ver
   if gh pr create --title "chore: release $version" --body "$changelog" --label release; then
     echo "Created release PR"
   else
-    gh pr edit release --title "chore: release $version" --body "$changelog"
+    gh pr edit release --title "chore: release $version" --body "$changelog" --add-label release
     echo "Updated release PR"
   fi
 elif [[ -n "$current_version" && "$current_version" != "$latest_release_version" ]]; then
