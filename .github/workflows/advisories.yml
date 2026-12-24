@@ -58,7 +58,12 @@ jobs:
           # GHSA-c859-jr93-m5j4 (minimatch.escape() output matches more or
           # less than the literal input): nothing in the bundle calls
           # escape(); @actions/glob only constructs Minimatch and matches.
-          ignored='["https://github.com/advisories/GHSA-g3hv-75wg-m249","https://github.com/advisories/GHSA-c859-jr93-m5j4"]'
+          #
+          # GHSA-2gwh-2hvc-7qgh (globEscape is slow on crafted input): no
+          # patched @actions/glob exists. It escapes only the working
+          # directory, home directory and filesystem root, which come from
+          # the runner. Remove it once a patched release is out.
+          ignored='["https://github.com/advisories/GHSA-g3hv-75wg-m249","https://github.com/advisories/GHSA-c859-jr93-m5j4","https://github.com/advisories/GHSA-2gwh-2hvc-7qgh"]'
           npm audit --audit-level=moderate --json > "$RUNNER_TEMP/audit.json" || true
           # An audit that errors out (registry unreachable) has no
           # .vulnerabilities; treat that as a failure so it still reports.
