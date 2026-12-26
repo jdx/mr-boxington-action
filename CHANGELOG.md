@@ -1,7 +1,20 @@
 # Changelog
 
 ---
-## [1.10.2](https://github.com/jdx/mr-boxington-action/compare/v1.10.1..v1.10.2) - 2026-12-18
+## [1.10.3](https://github.com/jdx/mr-boxington-action/compare/v1.10.2..v1.10.3) - 2026-12-26
+
+### 📚 Documentation
+
+- tell agents to end fix replies with a 👍 request (#155) by [@jdx](https://github.com/jdx) in [#155](https://github.com/jdx/mr-boxington-action/pull/155)
+
+### ⚙️ Miscellaneous Tasks
+
+- **(deps)** bump jdx/mise-action from 5.6.0 to 5.6.1 (#152) by [@dependabot[bot]](https://github.com/dependabot[bot]) in [#152](https://github.com/jdx/mr-boxington-action/pull/152)
+- clear the Vite and @actions/glob advisories (#154) by [@jdx](https://github.com/jdx) in [#154](https://github.com/jdx/mr-boxington-action/pull/154)
+- restore the release label when updating a release PR (#156) by [@jdx](https://github.com/jdx) in [#156](https://github.com/jdx/mr-boxington-action/pull/156)
+
+---
+## [1.10.2](https://github.com/jdx/mr-boxington-action/compare/v1.10.1..v1.10.2) - 2026-12-19
 
 ### ⚙️ Miscellaneous Tasks
 
