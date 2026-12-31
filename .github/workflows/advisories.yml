@@ -119,7 +119,8 @@ jobs:
   # A job of its own, so that npm can't use the permission to send mail.
   mail:
     needs: advisories
-    if: ${{ !cancelled() && github.repository == 'jdx/mr-boxington-action' && needs.advisories.result == 'failure' }}
+    # A check that runs into its time limit counts as cancelled.
+    if: ${{ always() && github.repository == 'jdx/mr-boxington-action' && contains(fromJSON('["failure", "cancelled"]'), needs.advisories.result) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -128,8 +129,8 @@ jobs:
       - uses: jdx/facteur@6cbb0c98d47b37dadaec6b1f915166826578d9b4
         with:
           url: https://facteur.jdx.dev
-          title: "❌ npm audit found an advisory"
+          title: "❌ npm advisory check failed"
           text: |
-            The daily `npm audit` check failed. The full report is in the summary of the run.
+            The daily `npm audit` check failed or was interrupted. ${{ needs.advisories.outputs.report && 'The full report is in the summary of the run.' || 'There is no report, so the check itself may be broken.' }}
 
             ${{ needs.advisories.outputs.report }}
