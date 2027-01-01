@@ -33,7 +33,8 @@ gh workflow run start-release.yml -f dry-run=true
 ## If something fails
 
 - A check of the release commit: fix it on `main`, and start the release again once
-  the checks have passed there. If the version changes by that, close the old
+  the checks have passed there. Use `replace` if only the release run failed, and not
+  the checks of the pull request. If the version changes by that, close the old
   release pull request first.
 - Anything after the confirmation: repeat the failed jobs of the run. It finishes
   what is missing.
