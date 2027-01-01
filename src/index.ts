@@ -26,7 +26,6 @@ import {
   type CallingCardRow,
   cargoTargetDirectory,
   effectiveRestoreKeys,
-  generatedKey,
   generatedRestoreKey,
   githubCacheGeneration,
   githubObjectGcDefault,
@@ -55,6 +54,7 @@ import {
   savePolicy,
   supportsDirectoryBundle,
   targetModeSettings,
+  targetJobKeys,
   targetToolDirectory,
   toolchainSegment,
   validateCleanTargetBeforeExport,
@@ -96,6 +96,7 @@ import {
   describeSelection,
   fileSha256,
   findOnPath,
+  idleIncrementalEntry,
   prepareSelectiveRestore,
   recordPlanForSave,
   restoreLeavingOut,
@@ -861,15 +862,16 @@ async function runCacheBackend(setup: CacheBackendSetup): Promise<void> {
     context.runAttempt,
     dependencySegment
   )
-  // An empty volume's fallback entry holds what this job built, so its key
-  // names the job; the GitHub backend's keys are unchanged.
+  // An empty volume's fallback entry holds what this job built.
   const keyScope = volumeFallback ? fallbackKeyScope(toolchain, process.env.GITHUB_JOB) : toolchain
-  const primaryKey = primaryCacheKey(
-    cacheKeyInput,
-    core.getInput('cache-key-suffix'),
-    generatedKey(process.platform, process.arch, generation, keyScope, sha)
-  )
+  const suffix = core.getInput('cache-key-suffix')
   const explicitRestoreKeys = core.getMultilineInput('restore-keys').filter(Boolean)
+  const prefix = generatedRestoreKey(process.platform, process.arch, generation, keyScope)
+  const scoped =
+    targetCache && dependencySegment && suffix && explicitRestoreKeys.length === 0
+      ? targetJobKeys(prefix, dependencySegment, suffix)
+      : undefined
+  const requestedKey = scoped?.key ?? primaryCacheKey(cacheKeyInput, suffix, prefix + sha)
   const generatedRestoreKeys: string[] = []
   if (explicitRestoreKeys.length === 0) {
     if (save && context.eventName === 'pull_request' && !dependencySegment) {
@@ -877,9 +879,7 @@ async function runCacheBackend(setup: CacheBackendSetup): Promise<void> {
         pullRequestRestoreKey(process.platform, process.arch, generation, keyScope, baseSha)
       )
     }
-    generatedRestoreKeys.push(
-      generatedRestoreKey(process.platform, process.arch, generation, keyScope)
-    )
+    generatedRestoreKeys.push(prefix)
     // A fallback job with no entry of its own takes the newest one another
     // job saved with the same compiler.
     if (keyScope !== toolchain) {
@@ -888,7 +888,8 @@ async function runCacheBackend(setup: CacheBackendSetup): Promise<void> {
       )
     }
   }
-  const restoreKeys = effectiveRestoreKeys(explicitRestoreKeys, generatedRestoreKeys)
+  const restoreKeys =
+    scoped?.restoreKeys ?? effectiveRestoreKeys(explicitRestoreKeys, generatedRestoreKeys)
   const cargoHome = process.env.CARGO_HOME || path.join(homedir(), '.cargo')
   const targetPaths = [
     targetDirectory,
@@ -924,7 +925,7 @@ async function runCacheBackend(setup: CacheBackendSetup): Promise<void> {
         clearSourceTimesEntry(entryDirectory)
         sourceTimesEntry = await cache.restoreCache(
           [entryDirectory],
-          sourceTimesEntryKey(primaryKey),
+          sourceTimesEntryKey(requestedKey),
           sourceTimesEntryRestoreKeys(restoreKeys)
         )
       } catch (error) {
@@ -950,29 +951,37 @@ async function runCacheBackend(setup: CacheBackendSetup): Promise<void> {
       savedTimesRestoreMs
     })
   }
-  // A job that only restores leaves out what its build will write again, and
-  // the incremental state of crates that build will not compile.
+  const restoreJob = {
+    cacheMode: githubCacheMode,
+    save,
+    platform: process.platform,
+    enabled: core.getBooleanInput('selective-restore'),
+    sourceTimes: core.getBooleanInput('restore-source-times')
+  }
+  const planInputs = {
+    entryDirectory: sourceTimesEntryDirectory(),
+    prepared: preparedSourceTimes,
+    carried: carried
+      ? {savedTimes: carried.records.savedTimes, ...carriedCheckout(carried)}
+      : undefined
+  }
+  // Saving jobs need the entire target. On an exact hit they can leave a
+  // separate incremental entry untouched if the plan predicts no rebuild.
+  const idle =
+    dependencySegment &&
+    targetSettings?.cacheDirectory &&
+    sourceTimesEntry === sourceTimesEntryKey(requestedKey)
+      ? idleIncrementalEntry({...planInputs, job: restoreJob, key: requestedKey})
+      : undefined
   let selective: SelectiveRestore | undefined
-  if (
-    selectiveRestoreApplies({
-      cacheMode: githubCacheMode,
-      save,
-      platform: process.platform,
-      enabled: core.getBooleanInput('selective-restore'),
-      sourceTimes: core.getBooleanInput('restore-source-times')
-    })
-  ) {
+  if (selectiveRestoreApplies(restoreJob)) {
     const prepared = prepareSelectiveRestore({
-      entryDirectory: sourceTimesEntryDirectory(),
-      prepared: preparedSourceTimes,
+      ...planInputs,
       workspace: process.env.GITHUB_WORKSPACE || process.cwd(),
       targetDirectory,
       mbxCache: targetSettings?.cacheDirectory,
       tempDirectory: process.env.RUNNER_TEMP || tmpdir(),
-      realTar: findOnPath('tar', process.env.PATH),
-      carried: carried
-        ? {savedTimes: carried.records.savedTimes, ...carriedCheckout(carried)}
-        : undefined
+      realTar: findOnPath('tar', process.env.PATH)
     })
     if (typeof prepared === 'string') {
       const message = `Selective restore: restoring everything because ${prepared}`
@@ -1004,7 +1013,7 @@ async function runCacheBackend(setup: CacheBackendSetup): Promise<void> {
   const restoreEntry = (key?: string): Promise<string | undefined> =>
     restoreCached(
       key === undefined
-        ? {paths: cachePaths, key: primaryKey, restoreKeys}
+        ? {paths: cachePaths, key: requestedKey, restoreKeys}
         : {paths: cachePaths, key}
     )
   // The state's own entry is downloaded while the large one extracts when it
@@ -1026,10 +1035,11 @@ async function runCacheBackend(setup: CacheBackendSetup): Promise<void> {
   )
   const prefetch =
     mbxCache &&
+    !idle &&
     !directoryHasEntries(incrementalDirectory(mbxCache)) &&
     !(selective && selective.selection.rebuilt === 0)
       ? startIncrementalPrefetch(
-          {paths: cachePaths, key: primaryKey, restoreKeys},
+          {paths: cachePaths, key: requestedKey, restoreKeys},
           {paths: [incrementalDirectory(mbxCache)], revision: incrementalRevision},
           prefetchDeps
         )
@@ -1063,6 +1073,7 @@ async function runCacheBackend(setup: CacheBackendSetup): Promise<void> {
         revision: incrementalRevision,
         targetDirectory,
         selective,
+        idle,
         env: process.env,
         restore: async (paths, key, keys) =>
           (await restoreFromPrefetch(
@@ -1100,6 +1111,9 @@ async function runCacheBackend(setup: CacheBackendSetup): Promise<void> {
   // Only now: the toolchain's restore ran beside the cache's and may have
   // looked `tar` up while the wrapper was first on PATH.
   selective?.wrapper.remove()
+  // Keep using an existing exact entry and its incremental revisions until
+  // dependencies change, without a second upload just to migrate its name.
+  const primaryKey = scoped && restoredKey === scoped.legacy ? scoped.legacy : requestedKey
   if (targetCache) {
     installed = await stageTargetCacheMbx(
       await setupMbx(core.getInput('version'), githubToken, toolDirectory),
@@ -1734,6 +1748,9 @@ function incrementalStateUnchanged(mbxCache: string, key: string): boolean {
  * for a week is not carried on.
  */
 async function saveIncrementalAfterHit(key: string, mbxCache: string): Promise<void> {
+  // Even if an unexpected compilation produced state, publishing that subset
+  // as the newest entry would hide the complete state we skipped.
+  if (core.getState(INCREMENTAL_RESTORE_STATE) === 'not-needed') return
   const revision = core.getState(INCREMENTAL_REVISION_STATE)
   const directory = incrementalDirectory(mbxCache)
   if (!revision || !directoryHasEntries(directory)) return

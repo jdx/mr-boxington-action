@@ -149,10 +149,10 @@ The incremental state is saved as a cache entry of its own, under the cache key
 followed by `-incremental-` and the commit, because it is a large part of the
 payload, a job that compiles no workspace crate never reads it, and it has to
 stay fresh while the large entry does not (see
-[how often the cache is saved](#how-often-the-cache-is-saved)). A job that saves
-the cache restores the newest such entry after the large entry, and so does a
-job that only restores, unless `selective-restore` finds that its build will
-rebuild no workspace unit; that job does not download it. Its download starts
+[how often the cache is saved](#how-often-the-cache-is-saved)). Jobs restore
+the newest such entry unless [selective restore](#selective-restore) predicts
+no workspace rebuild. A saving job can skip that entry only on an exact
+dependency hit and leaves the saved state untouched. When needed, its download starts
 once the large entry's archive is downloaded, while that archive extracts, and
 goes to memory when it fits there. GitHub evicts entries separately, and fewer
 jobs read this one. When it is missing, the workspace
@@ -335,8 +335,8 @@ against its own `cargo metadata`:
 `cache-key` and newline-separated `restore-keys` are available when the default
 `${platform}-${architecture}-mbx-${generation}-${toolchain}-${revision}` layout
 is not enough. `${revision}` is the [dependency digest](#how-often-the-cache-is-saved)
-in the `target` payload and the commit in the `objects` payload. Use `cache-key-suffix` to give parallel jobs distinct primary
-keys while keeping the generated restore prefixes shared:
+in the `target` payload and the commit in the `objects` payload. Use
+`cache-key-suffix` to give parallel jobs distinct primary keys.
 
 ```yaml
 - uses: jdx/mr-boxington-action@v1
@@ -344,8 +344,15 @@ keys while keeping the generated restore prefixes shared:
     cache-key-suffix: ${{ matrix.job }}
 ```
 
-The suffix is appended after the complete generated key and does not alter
-restore prefixes, so a job can warm-start from another job's compatible entry.
+For a generated `target` key with the default restore prefixes, the key ends
+in `${suffix}:${dependency-digest}`. When dependencies change, a job looks for
+its own previous target first. If there is none, it can still start from
+another job's compatible target. An exact hit on the old layout is reused
+without another upload. Job-specific fallback becomes available once a job
+has saved a target with the new layout.
+
+With explicit `restore-keys`, the `objects` payload or a key based on a commit,
+the suffix still follows the complete key and restore prefixes are unchanged.
 It accepts ASCII letters, numbers, periods, underscores, or hyphens, and the
 final generated key must be at most 512 characters. `cache-key-suffix` cannot be
 combined with `cache-key`; use `cache-key` alone when supplying the complete
@@ -375,9 +382,9 @@ cache on dependencies` names the files that went in.
 
 The saved `target` tree then holds the workspace crates as they were when the
 dependencies last changed, and Cargo rebuilds those that changed since. The
-incremental state is what makes that rebuild short, and it is saved on every
-push to the default branch, keyed on the commit, whether the large entry was an
-exact hit or not; each job restores the newest. mbx names a crate's state after
+incremental state is what makes that rebuild short. A push to the default
+branch can update it under the new commit even on an exact hit on the large
+entry. mbx names a crate's state after
 its compiler invocation, which the dependencies decide and the `target` tree
 does not, so a job compiles a crate from the state of the previous push even
 though the tree it restored is older. A push that compiled no workspace crate,
@@ -528,7 +535,7 @@ aliases for `remote-url` and `remote-mode`.
 | `selective-restore`         | `true`                | `target` mode on Linux: skip restoring files the build writes again or ignores |
 | `restore-generated-files`   | `true`                | `target` mode: put back files a build script generated beside its sources      |
 | `cache-key`                 | generated             | Complete GitHub cache primary key                                              |
-| `cache-key-suffix`          |                       | Safe suffix for generated primary keys; restore prefixes stay shared           |
+| `cache-key-suffix`          |                       | Job label for generated keys. Target restores prefer the same job             |
 | `restore-keys`              | generated             | Newline-separated GitHub restore prefixes                                      |
 | `remote-url`                |                       | Cache server URL or `s3://` bucket; keeps `MBX_REMOTE_URL` when omitted        |
 | `namespace`                 |                       | Remote namespace; keeps `MBX_REMOTE_NAMESPACE` when omitted                    |
@@ -617,6 +624,8 @@ The save step logs how many files this applied to. A build script or procedural
 macro that reads a file without telling Cargo about it behaves as it does in a
 local build: Cargo does not run it again when only that file changes.
 
+### Selective restore
+
 `selective-restore` makes a job that only restores the cache, such as a pull
 request's, restore less of it. Most of a saved target directory is not used by
 such a job: the build writes the libraries and executables of every crate it
@@ -635,8 +644,14 @@ times, so it knows which files changed. It leaves out of the restore:
   the fingerprint Cargo keeps for each of those crates;
 - mbx's incremental state for the workspace crates that will not be compiled.
 
-When no workspace unit will be rebuilt, the job does not download the cache
-entry that holds the incremental state at all.
+When the plan predicts no workspace rebuild, the job skips the separate
+incremental download. A saving job always restores the complete target. It can
+skip the separate entry only when the generated dependency key, saved source
+times and restored target all match the plan, and the plan knows every
+crate named in the recorded state. In that case it also skips the
+incremental upload, so an unexpected compilation cannot replace a complete
+entry with just the state of the crates it built. A fallback hit still brings
+back the state for the next save.
 
 The log line that starts with `Selective restore:` says how many files and how
 much data were left out. Crates from registries, build scripts' executables and
@@ -655,11 +670,13 @@ The job has to build what it uses, though: a step that runs an executable
 straight from the restored target directory, without a Cargo command that
 builds it first, does not find the executable of a crate that changed.
 
+Deleting a file can give its neighbors and the package manifest fresh times
+so Cargo notices the deletion. If their contents still match the saved
+digests, those times alone do not invalidate the plan. Crates that read or
+watch the affected paths are still marked for rebuilding.
+
 The whole cache is restored, as it is with the input off:
 
-- in every job that saves the cache, since that job's target directory becomes
-  the next cache, and a tree with files left out would make every cache hold
-  less than the one before it;
 - when a `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml` or
   `.cargo/config.toml` changed;
 - when the cache was saved by a version of the action that recorded no plan, or
@@ -673,8 +690,7 @@ The whole cache is restored, as it is with the input off:
 - when `restore-source-times` is off or could not set the times before the
   restore, which includes a runner that kept its target directory from an
   earlier job;
-- when the `tar` on `PATH` is not GNU tar, which the list of files to skip is
-  written for;
+- when a restore-only job cannot use GNU tar to skip individual files;
 - when the restore fails, stops part way, or brings back another cache than the
   one the plan was recorded for. The action then restores the cache a second
   time without leaving anything out and logs a warning. A selective restore
@@ -683,6 +699,8 @@ The whole cache is restored, as it is with the input off:
 It applies on Linux only. On macOS and Windows every job restores the whole
 cache and no plan is recorded, whatever the input says. Set the input to `false`
 to always restore the whole cache on Linux too.
+
+### Generated files
 
 `restore-generated-files` covers a build script that generates a file beside its
 sources, in a path git ignores, and asks Cargo to watch it with

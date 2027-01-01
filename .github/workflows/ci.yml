@@ -174,7 +174,7 @@ jobs:
       - run: mbx build --locked --manifest-path .github/e2e/selective/Cargo.toml
 
   # A restoring job whose checkout is the one that was saved: nothing is
-  # rebuilt, so the entry holding the incremental state is not downloaded.
+  # rebuilt, so even a push that can save leaves the separate state alone.
   selective-unchanged:
     needs: selective-save
     runs-on: ubuntu-latest
@@ -199,7 +199,7 @@ jobs:
           working-directory: .github/e2e/selective
       - name: Check the incremental state was left where it was
         env:
-          SAVE_ELIGIBLE: ${{ steps.mbx.outputs.cache-save-eligible }}
+          CACHE_HIT: ${{ steps.mbx.outputs.cache-hit }}
           EXPECT_SAVED: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
         run: node .github/e2e/selective-restore.mjs unchanged
 

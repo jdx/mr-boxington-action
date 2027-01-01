@@ -38,6 +38,7 @@ import {
   savePolicy,
   supportsDirectoryBundle,
   targetModeSettings,
+  targetJobKeys,
   targetToolDirectory,
   toolchainSegment,
   validateCleanTargetBeforeExport,
@@ -270,6 +271,31 @@ describe('inputs', () => {
     expect(multibyteBaseKey).toHaveLength(512)
     expect(Buffer.byteLength(multibyteBaseKey, 'utf8')).toBeGreaterThan(512)
     expect(() => primaryCacheKey('', 'job', 'é'.repeat(509))).toThrow(/at most 512 characters/)
+  })
+
+  it("prefers a target built for the same job without losing a sibling's warm start", () => {
+    const prefix = generatedRestoreKey('linux', 'x64', 'v1-target', 'rust-0123456789ab')
+    const test = targetJobKeys(prefix, 'deps-new', 'test')
+    const previous = targetJobKeys(prefix, 'deps-old', 'test')
+    const worker = targetJobKeys(prefix, 'deps-old', 'test-worker')
+    const lint = targetJobKeys(prefix, 'deps-old', 'lint')
+    const [own, legacy, shared] = test.restoreKeys
+    expect(test.key).toBe(`${prefix}test:deps-new`)
+    expect(previous.key.startsWith(own!)).toBe(true)
+    expect(worker.key.startsWith(own!)).toBe(false)
+    expect(lint.key.startsWith(own!)).toBe(false)
+    expect(legacy).toBe(primaryCacheKey('', 'test', prefix + 'deps-new'))
+    expect(test.legacy).toBe(legacy)
+    expect(shared).toBe(prefix)
+    expect(worker.key.startsWith(shared!)).toBe(true)
+  })
+
+  it('keeps the previous target key length and validates the job delimiter', () => {
+    const keys = targetJobKeys('x'.repeat(500), 'deps-123', 'job')
+    expect(keys.key).toHaveLength(512)
+    expect(keys.legacy).toHaveLength(512)
+    expect(() => targetJobKeys('x'.repeat(501), 'deps-123', 'job')).toThrow(/512/)
+    expect(() => targetJobKeys('prefix-', 'deps-123', 'job:one')).toThrow(/only ASCII/)
   })
 
   it('rejects a suffix alongside an explicit complete primary key', () => {

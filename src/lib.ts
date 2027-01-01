@@ -476,6 +476,24 @@ export function generatedRestoreKey(
   return `${os}-${arch}-mbx-${generation}-${toolchain}-`
 }
 
+/**
+ * Prefer this job's previous target after a dependency change. Put the job
+ * before the digest so GitHub can match it by prefix. ':' cannot occur in a
+ * suffix, so 'test' cannot pick 'test-worker' ahead of its own older tree.
+ * Replacing the old separator keeps the key's length (and room for sidecars).
+ */
+export function targetJobKeys(prefix: string, digest: string, suffix: string) {
+  const legacy = primaryCacheKey('', suffix, prefix + digest)
+  const job = `${prefix}${suffix}:`
+  return {
+    key: job + digest,
+    legacy,
+    // The service prefers an exact match, including the previous layout,
+    // over all prefixes. A new job can still warm up from a sibling.
+    restoreKeys: [job, legacy, prefix]
+  }
+}
+
 /** Use caller prefixes as given, or the generated defaults when none were provided. */
 export function effectiveRestoreKeys(
   explicit: string[],

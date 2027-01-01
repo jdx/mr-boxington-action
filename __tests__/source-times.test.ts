@@ -14,6 +14,7 @@ import {
 import {tmpdir} from 'node:os'
 import path from 'node:path'
 import {describe, expect, it, vi} from 'vitest'
+import {checkoutOf, selectExclusions, type RestorePlan} from '../src/restore-plan.js'
 import {
   copyManifestToEntry,
   describeRecord,
@@ -327,6 +328,36 @@ describe('restoring source times', () => {
     git(repo, 'rm', '-q', 'src/nested/mod.rs')
     const prepared = prepareSourceTimes(dependencies(repo, LATER, {savedTimesFile}).deps)
     expect(prepared!.early!.gone).toEqual({files: ['src/nested/mod.rs'], dirs: ['src/nested']})
+  })
+
+  it('keeps the restore plan when a deletion stamps unchanged Cargo files', () => {
+    const {repo, target} = repository()
+    write(repo, 'Cargo.lock', 'version = 4\n')
+    write(repo, 'cliff.toml', '# old\n')
+    git(repo, 'add', 'Cargo.lock', 'cliff.toml')
+    stampSourceTimes(dependencies(repo, SAVED).deps)
+    recordSourceTimes(dependencies(repo, SAVED).deps)
+    git(repo, 'rm', '-q', '-f', 'cliff.toml')
+    checkout(repo)
+    const savedTimesFile = path.join(target, SOURCE_TIMES_MANIFEST)
+    const restore = () => checkoutOf(prepareSourceTimes(dependencies(repo, LATER, {savedTimesFile}).deps)!)!
+    const tree = restore()
+    for (const file of ['Cargo.toml', 'Cargo.lock']) {
+      expect(mtimeNs(path.join(repo, file))).toBe(ns(LATER))
+      expect(tree.files.get(file)).toBe(false)
+    }
+    const plan: RestorePlan = {
+      version: 1, manifest: '', state: [],
+      units: [{dir: 'script', crates: [], hashes: [], deps: [], inputs: [], watch: [], outputs: []}]
+    }
+    expect(selectExclusions(plan, tree)).toMatchObject({rebuilt: 0})
+    expect(selectExclusions(plan, tree).reason).toBeUndefined()
+    // A script watching a retimed file still observes the deletion.
+    plan.units[0]!.watch = ['Cargo.toml']
+    expect(selectExclusions(plan, tree).rebuilt).toBe(1)
+    // A real, same-length edit beside a deletion must still restore everything.
+    write(repo, 'Cargo.lock', 'version = 3\n')
+    expect(selectExclusions(plan, restore()).reason).toBe('Cargo.lock changed')
   })
 
   it('sets times before the restore from the saved times entry and only checks after it', () => {

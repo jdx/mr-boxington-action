@@ -138,6 +138,8 @@ export interface SourceTimesRecords {
 interface Read {
   digest: string
   stats: BigIntStats
+  /** Same saved contents, but stamped anew to make Cargo notice a deletion. */
+  retimed?: boolean
 }
 
 /**
@@ -732,11 +734,12 @@ function applyTimes(
     setModified(entry, seconds)
     return true
   }
-  const noteAfter = (kind: 'files' | 'dirs', entry: Entry, current: string): void => {
+  const noteAfter = (kind: 'files' | 'dirs', entry: Entry, current: string, retimed = false): void => {
     if (keepAfter) {
       applied.after[kind].set(entry.key, {
         digest: current,
-        stats: lstatSync(entry.file, {bigint: true})
+        stats: lstatSync(entry.file, {bigint: true}),
+        retimed
       })
     }
   }
@@ -749,19 +752,21 @@ function applyTimes(
       }
       const size = Number(entry.stats.size)
       const record = manifest?.files.get(entry.key)
-      const keep =
+      const same =
         manifest !== undefined &&
         record !== undefined &&
         usableSeconds(record.seconds, manifest.at) &&
         record.size === size &&
-        record.digest === current &&
+        record.digest === current
+      const keep =
+        same &&
         !missing.dirs.has(path.posix.dirname(entry.key)) &&
         !missing.manifests.has(entry.key)
       const seconds = keep ? record.seconds : stamp
       if (set(entry, seconds)) applied.filesSet++
       applied.files.set(entry.key, [current, size, seconds])
       if (keep) applied.filesKept++
-      noteAfter('files', entry, current)
+      noteAfter('files', entry, current, same && !keep)
     } catch (error) {
       failed(entry, error)
     }
