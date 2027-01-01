@@ -4,15 +4,15 @@
  * It is a large part of what the `target` payload carries, and a job that
  * compiles no workspace crate never opens it. Saved inside the large entry it
  * is downloaded by every job, whether or not it is then extracted. Saved on its
- * own, a job that only restores can leave it where it is.
+ * own, a job that expects no rebuild can leave it where it is.
  *
  * The large entry is keyed on the dependencies (see `dependency-key.ts`), so
  * the default branch saves it again only when they change, and the target tree
  * it holds grows older in between. The state cannot wait that long: it is what
  * lets rustc compile a crate that changed since then without starting over. So
  * the state's entry is keyed on the commit, as `<large key>-incremental-<commit>`,
- * and saved by every run that saves, whether the large entry was an exact hit
- * or not; a run restores the newest one under its large entry's key. mbx names
+ * and can be refreshed even on an exact hit. A run that skips the state's
+ * download on an exact hit leaves that entry alone in the post step. mbx names
  * a crate's state by its rustc invocation, which the dependencies decide and
  * the target tree does not, so newer state is read against an older tree.
  *
@@ -175,8 +175,8 @@ export type IncrementalRestore =
 /**
  * Restores the newest incremental state saved beside the cache restored as
  * `restoredKey`, unless that cache holds it already, or this job's restore plan
- * says no workspace unit will be rebuilt. A job that saves the cache has no
- * plan and always restores it. Never throws.
+ * says no workspace unit will be rebuilt. A saving job can skip the whole
+ * entry on an exact hit, but never extracts only part of it. Never throws.
  */
 export async function restoreIncrementalEntry(deps: {
   mbxCache: string
@@ -186,6 +186,8 @@ export async function restoreIncrementalEntry(deps: {
   targetDirectory: string
   /** The plan the large entry was restored with, if it was restored selectively. */
   selective: SelectiveRestore | undefined
+  /** A saving job predicted no rebuild for this exact target and manifest. */
+  idle?: {key: string; manifest: string}
   env: NodeJS.ProcessEnv
   /**
    * Restores the entry saved as `key`, or else the newest one whose key starts
@@ -203,7 +205,10 @@ export async function restoreIncrementalEntry(deps: {
     deps.selective && restoredTreeMatchesPlan(deps.targetDirectory, deps.selective)
       ? deps.selective
       : undefined
-  if (selective && selective.selection.rebuilt === 0) {
+  if (
+    selective?.selection.rebuilt === 0 ||
+    (deps.idle?.key === deps.restoredKey && restoredTreeMatchesPlan(deps.targetDirectory, deps.idle))
+  ) {
     deps.info('Not downloading the incremental state: no workspace unit will be rebuilt')
     return 'not-needed'
   }
