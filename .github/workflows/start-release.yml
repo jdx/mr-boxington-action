@@ -1,0 +1,36 @@
+# Starts a release from the newest commit on main that passed its checks, on a
+# branch of its own, and then release.yml, which tests and publishes it.
+name: start-release
+
+on:
+  schedule:
+    # Every day, but only if a release is due. communique.toml says when.
+    - cron: "0 10 * * *"
+  # By hand, a release starts whenever there is something to release.
+  workflow_dispatch:
+    inputs:
+      replace:
+        description: Replace an unpublished release even if its checks passed
+        type: boolean
+        default: false
+      dry-run:
+        description: Only show what would happen
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  start:
+    if: github.repository == 'jdx/mr-boxington-action'
+    permissions:
+      contents: read
+      actions: write # starts release.yml
+    uses: jdx/communique/.github/workflows/shared-start.yml@f15a0595252d3ef3b58cf1c48d82680421cc0917 # v1.19.0
+    with:
+      publish-workflow: release.yml
+      replace: ${{ inputs.replace || false }}
+      dry-run: ${{ inputs.dry-run || false }}
+    secrets:
+      # Not the built-in token: GitHub starts no checks for what that one pushes.
+      token: ${{ secrets.RELEASE_PLZ_GITHUB_TOKEN }}

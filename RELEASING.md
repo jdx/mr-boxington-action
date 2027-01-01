@@ -1,39 +1,55 @@
 # Releasing
 
-The release flow follows `jdx/mise-action`: conventional commits on `main`
-produce a release PR, and merging that PR publishes the release. Nobody needs
-to update the package version or move the major action tag by hand.
+Releases run with [communique](https://communique.jdx.dev/guide/release-branches)
+from a branch of their own. Nobody updates the package version or moves the major
+tag by hand.
 
 ## Flow
 
-1. `.github/workflows/release-plz.yml` runs after a push to `main` and opens or
-   updates the `release` PR. `git-cliff` chooses the next semantic version and
-   writes `CHANGELOG.md`.
-2. CI validates the release PR, including the checked-in `dist/index.js`.
-3. The scheduled auto-merge workflow enables squash auto-merge when at least seven
-   days have passed since the last release and a `fix` or `feat` is pending.
-   A manual dispatch bypasses those cadence checks.
-4. Merging a PR labeled `release` triggers `.github/workflows/release.yml`. It
-   creates the immutable version tag and GitHub release, then force-moves the
-   major tag (for example, `v1`) to the same commit.
-5. When the variables for Claude are configured, Communiqué rewrites the
-   generated notes with a user-oriented summary. This enhancement is not a
-   release gate.
+1. `.github/workflows/start-release.yml` runs every day. If the last release is two
+   days old and a `fix` or `feat` is pending, it takes the newest commit on `main`
+   that passed its checks, works out the version from the commit titles, writes it
+   to `package.json` and `package-lock.json`, adds the section to `CHANGELOG.md`,
+   and pushes this as `release/<version>` with a pull request. By hand, a release
+   starts whenever there is something to release.
+2. It starts `.github/workflows/release.yml`, which runs on `main`. That runs CI
+   on exactly the release commit, including the check that `dist` belongs to the
+   source.
+3. Claude writes the release notes, and reviews the changes since the last release
+   for obvious malware. The review only informs.
+4. The run waits until the maintainer confirms the commit, in the environment
+   `release`.
+5. It creates the version tag and the GitHub release. After that it moves the major
+   tag (for example, `v1`) to the newest release.
+6. The branch is merged back into `main` with a merge commit, so that the tag stays
+   in its history. Never squash, rebase or merge that pull request by hand.
+
+To see the next version without starting a release:
+
+```sh
+gh workflow run start-release.yml -f dry-run=true
+```
+
+## If something fails
+
+- A check of the release commit: fix it on `main`, and start the release again once
+  the checks have passed there. If the version changes by that, close the old
+  release pull request first.
+- Anything after the confirmation: repeat the failed jobs of the run. It finishes
+  what is missing.
+- A conflict while merging back: resolve it on the release branch with a merge of
+  `main`, and start `release.yml` again for the branch.
 
 ## Repository setup
 
-- Add a `release` label.
-- Add `RELEASE_PLZ_GITHUB_TOKEN`, a fine-grained token able to write repository
-  contents and pull requests. A separate token is required because pushes made
-  with the workflow `GITHUB_TOKEN` do not start CI for the release branch.
-- Optionally add the repository variables `ANTHROPIC_FEDERATION_RULE_ID` and
-  `ANTHROPIC_ORGANIZATION_ID`, which sign Communiqué in to Claude through GitHub
-  OIDC for the release notes.
-- Enable auto-merge in the repository settings if scheduled releases should
-  merge automatically.
-- Enable immutable releases so published action tags and assets cannot be
-  rewritten. The moving major tag remains the supported floating entry point.
-
-Run `mise run release-plz` locally for a dry run. It prints the proposed
-version and release notes without changing the working tree unless `DRY_RUN=0`
-is set.
+- A label `release`.
+- The secret `RELEASE_PLZ_GITHUB_TOKEN`, a fine-grained token able to write
+  repository contents and pull requests. What the workflow `GITHUB_TOKEN` pushes
+  starts no CI.
+- The repository variables `ANTHROPIC_FEDERATION_RULE_ID` and
+  `ANTHROPIC_ORGANIZATION_ID`, which sign communique in to Claude through GitHub
+  OIDC. Only `release.yml` on `main` is accepted.
+- The environment `release`, limited to `main`, with the release site's rule.
+- Merge commits allowed for pull requests.
+- Immutable releases, so that published tags can't be rewritten. The major tag has
+  no release of its own, so it can still move.
