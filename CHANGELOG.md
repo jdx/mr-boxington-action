@@ -1,6 +1,13 @@
 # Changelog
 
 ---
+
+## [1.10.3](https://github.com/jdx/mr-boxington-action/compare/v1.10.2...v1.10.3) - 2027-01-01
+
+### Changed
+
+- Skip incremental transfers on unchanged Linux builds ([#169](https://github.com/jdx/mr-boxington-action/pull/169))
+
 ## [1.10.2](https://github.com/jdx/mr-boxington-action/compare/v1.10.1..v1.10.2) - 2026-12-18
 
 ### ⚙️ Miscellaneous Tasks
