@@ -10,7 +10,7 @@ workflows:
     '.github/workflows/ci.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce'
-        - 'jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01'
+        - 'jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28'
     '.github/workflows/rebuild-dist.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e'
@@ -66,9 +66,9 @@ dependencies:
         commit: 'sha1-b3fba6c0438d6b73908147e62312d0504a9e4249'
         owner_id: 216188
         repo_id: 1518666504
-    'jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01':
-        ref: 'v5.6.2'
-        commit: 'sha1-409a78585f16b1cb5a75497118d8054c35839b01'
+    'jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28':
+        ref: 'v5.7.0'
+        commit: 'sha1-c722c743dbd892aaee8cd40b27c07c71f159aa28'
         owner_id: 216188
         repo_id: 738284564
     'jdx/octroi@ff3c001d449283c2187fe657694486b99e0c840e':
