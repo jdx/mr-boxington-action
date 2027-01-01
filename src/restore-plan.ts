@@ -39,10 +39,9 @@
  * - A build script's executable and its `OUT_DIR` are always restored: mbx
  *   replaces the executable with a launcher that needs the saved file, and a
  *   script may not write everything in `OUT_DIR` again.
- * - Nothing is left out in a job that saves the cache, which would then save a
- *   tree without the state of the crates this job did not compile.
- * - Only on Linux, and only with GNU tar: the members are named with options
- *   other tars read differently or do not have.
+ * - A saving job always restores the full target. When it leaves the separate
+ *   state entry untouched on an exact hit, it also skips publishing state.
+ * - Only on Linux. Leaving individual members out requires GNU tar options.
  */
 import {execFileSync} from 'node:child_process'
 import {createHash} from 'node:crypto'
@@ -537,10 +536,25 @@ function isPlain(file: string): boolean {
   )
 }
 
+/** Which units read a changed input, or why the plan cannot predict that. */
+function changedInputs(checkout: Checkout): ((unit: PlanUnit) => boolean) | string {
+  const changedFiles: string[] = []
+  for (const [key, kept] of checkout.files) {
+    if (kept) continue
+    if (describesTheBuild(key)) return `${key} changed`
+    changedFiles.push(key)
+  }
+  const changedDirs: string[] = []
+  for (const [key, kept] of checkout.dirs) if (!kept) changedDirs.push(key)
+  const changedBelow = (watched: string): boolean =>
+    changedFiles.some(key => isBelow(key, watched)) || changedDirs.some(key => isBelow(key, watched))
+  // A file that is gone is as good as changed: Cargo rebuilds for it.
+  return unit => unit.inputs.some(key => checkout.files.get(key) !== true) || unit.watch.some(changedBelow)
+}
+
 /**
- * Decides what to leave out of the restore. `checkout` says which tracked
- * paths kept a saved time; a unit that read one that did not is rebuilt, and
- * so is every unit that depends on a rebuilt one.
+ * Decides what to leave out of the restore. A unit that read a changed input
+ * is rebuilt, and so is every unit that depends on a rebuilt one.
  */
 export function selectExclusions(plan: RestorePlan, checkout: Checkout): Selection {
   const selection: Selection = {
@@ -552,29 +566,9 @@ export function selectExclusions(plan: RestorePlan, checkout: Checkout): Selecti
     outputBytes: 0,
     stateBytes: 0
   }
-  for (const [key, kept] of checkout.files) {
-    if (!kept && describesTheBuild(key)) {
-      selection.reason = `${key} changed`
-      return selection
-    }
-  }
-  const changedFiles: string[] = []
-  for (const [key, kept] of checkout.files) if (!kept) changedFiles.push(key)
-  const changedDirs: string[] = []
-  for (const [key, kept] of checkout.dirs) if (!kept) changedDirs.push(key)
-  const changedBelow = (watched: string): boolean =>
-    changedFiles.some(key => isBelow(key, watched)) || changedDirs.some(key => isBelow(key, watched))
-
-  const rebuilt = new Set<PlanUnit>()
-  for (const unit of plan.units) {
-    // A file that is gone is as good as changed: Cargo rebuilds for it.
-    if (
-      unit.inputs.some(key => checkout.files.get(key) !== true) ||
-      unit.watch.some(changedBelow)
-    ) {
-      rebuilt.add(unit)
-    }
-  }
+  const changed = changedInputs(checkout)
+  if (typeof changed === 'string') return {...selection, reason: changed}
+  const rebuilt = new Set(plan.units.filter(changed))
   const dependents = new Map<string, PlanUnit[]>()
   for (const unit of plan.units) {
     for (const hash of unit.deps) {
@@ -765,18 +759,13 @@ export interface RestoreJob {
   sourceTimes: boolean
 }
 
-/**
- * Whether this job may leave files out of its restore. Everywhere else the
- * whole entry is restored, as it was before there was a plan.
- */
+/** Only a job that will not save may extract a partial target. */
 export function selectiveRestoreApplies(job: RestoreJob): boolean {
-  return (
-    job.cacheMode === 'target' &&
-    !job.save &&
-    job.platform === 'linux' &&
-    job.enabled &&
-    job.sourceTimes
-  )
+  return !job.save && canUsePlan(job)
+}
+
+function canUsePlan(job: RestoreJob): boolean {
+  return job.cacheMode === 'target' && job.sourceTimes && restorePlanIsRecorded(job)
 }
 
 /**
@@ -819,18 +808,71 @@ export interface SelectiveRestore {
  * large entry are two cache entries, and a restore can pair one save's plan
  * with another save's tree.
  */
-export function restoredTreeMatchesPlan(targetDirectory: string, restore: SelectiveRestore): boolean {
+export function restoredTreeMatchesPlan(targetDirectory: string, restore: {manifest: string}): boolean {
   return fileSha256(path.join(targetDirectory, SOURCE_TIMES_MANIFEST)) === restore.manifest
+}
+
+interface PlanInputs {
+  entryDirectory: string
+  prepared: PreparedSourceTimes | undefined
+  /**
+   * Paths that will have the time they had at the save although the saved
+   * source times do not say so, and paths that will not: generated files put
+   * back beside the sources, and the directories they are in.
+   */
+  carried?: {savedTimes: string; files: ReadonlyMap<string, boolean>; dirs: ReadonlyMap<string, boolean>}
+}
+
+function matchingPlan(deps: PlanInputs): {plan: RestorePlan; checkout: Checkout} | string {
+  let checkout = deps.prepared ? checkoutOf(deps.prepared) : undefined
+  if (!checkout || !deps.prepared?.early) return 'no saved source times were set before the restore'
+  if (deps.carried && deps.carried.savedTimes === deps.prepared.early.manifest) {
+    checkout = {
+      ...checkout,
+      files: new Map([...checkout.files, ...deps.carried.files]),
+      dirs: new Map([...checkout.dirs, ...deps.carried.dirs])
+    }
+  }
+  const plan = readRestorePlan(deps.entryDirectory)
+  if (!plan) return 'the cache was saved without a plan'
+  if (plan.manifest !== deps.prepared.early.manifest) {
+    return 'the saved plan does not belong to the saved source times'
+  }
+  return {plan, checkout}
+}
+
+/**
+ * A saving job always extracts the entire target. Only an exact hit leaves
+ * that target in the cache, so only then can we leave its separate state in
+ * place too. Check the target's manifest again once it has actually arrived.
+ */
+export function idleIncrementalEntry(
+  deps: PlanInputs & {job: RestoreJob; key: string}
+): {key: string; manifest: string} | undefined {
+  if (!deps.job.save || !canUsePlan(deps.job)) return undefined
+  try {
+    const match = matchingPlan(deps)
+    if (typeof match === 'string') return undefined
+    const {plan, checkout} = match
+    if (!plan.units.length || !plan.state.length) return undefined
+    // Stop at the first changed unit. No dependency walk or tar list needed.
+    const changed = changedInputs(checkout)
+    if (typeof changed === 'string' || plan.units.some(changed)) return undefined
+    // A path dependency outside the checkout may have state but no inputs
+    // in the plan. Keep restoring it on saving jobs.
+    const known = new Set(plan.units.flatMap(unit => unit.crates))
+    if (plan.state.some(state => !known.has(state.crate))) return undefined
+    return {key: deps.key, manifest: plan.manifest}
+  } catch {
+    return undefined
+  }
 }
 
 /**
  * Sets up a restore that leaves files out, or returns why the whole entry is
  * restored. Never throws.
  */
-export function prepareSelectiveRestore(deps: {
-  /** Where the saved times' own entry was restored to. */
-  entryDirectory: string
-  prepared: PreparedSourceTimes | undefined
+export function prepareSelectiveRestore(deps: PlanInputs & {
   workspace: string
   targetDirectory: string
   mbxCache?: string
@@ -840,27 +882,11 @@ export function prepareSelectiveRestore(deps: {
   realTar: string | undefined
   /** What that `tar` prints for `--version`. */
   version?: (tar: string) => string
-  /**
-   * Paths that will have the time they had at the save although the saved
-   * source times do not say so, and paths that will not: generated files put
-   * back beside the sources, and the directories they are in.
-   */
-  carried?: {savedTimes: string; files: ReadonlyMap<string, boolean>; dirs: ReadonlyMap<string, boolean>}
 }): SelectiveRestore | string {
   try {
-    let checkout = deps.prepared ? checkoutOf(deps.prepared) : undefined
-    if (!checkout || !deps.prepared?.early) return 'no saved source times were set before the restore'
-    if (deps.carried && deps.carried.savedTimes === deps.prepared.early.manifest) {
-      checkout = {
-        files: new Map([...checkout.files, ...deps.carried.files]),
-        dirs: new Map([...checkout.dirs, ...deps.carried.dirs])
-      }
-    }
-    const plan = readRestorePlan(deps.entryDirectory)
-    if (!plan) return 'the cache was saved without a plan'
-    if (plan.manifest !== deps.prepared.early.manifest) {
-      return 'the saved plan does not belong to the saved source times'
-    }
+    const match = matchingPlan(deps)
+    if (typeof match === 'string') return match
+    const {plan, checkout} = match
     if (!deps.realTar) return 'tar was not found on PATH'
     const selection = selectExclusions(plan, checkout)
     if (selection.reason) return selection.reason

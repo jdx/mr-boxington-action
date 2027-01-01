@@ -173,8 +173,8 @@ jobs:
           save-on-workflow-dispatch: true
       - run: mbx build --locked --manifest-path .github/e2e/selective/Cargo.toml
 
-  # A restoring job whose checkout is the one that was saved: nothing is
-  # rebuilt, so the entry holding the incremental state is not downloaded.
+  # Restore the saved checkout in a job eligible to save. The next job
+  # needs the original incremental state for its changed checkout.
   selective-unchanged:
     needs: selective-save
     runs-on: ubuntu-latest
@@ -197,8 +197,11 @@ jobs:
         with:
           cache-generation: selective-ci-${{ github.run_id }}
           working-directory: .github/e2e/selective
+          save-on-pull-request: true
+          save-on-workflow-dispatch: true
       - name: Check the incremental state was left where it was
         env:
+          CACHE_HIT: ${{ steps.mbx.outputs.cache-hit }}
           SAVE_ELIGIBLE: ${{ steps.mbx.outputs.cache-save-eligible }}
           EXPECT_SAVED: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
         run: node .github/e2e/selective-restore.mjs unchanged

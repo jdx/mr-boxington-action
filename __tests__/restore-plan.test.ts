@@ -19,6 +19,7 @@ import {
   fileSha256,
   findOnPath,
   fingerprintHash,
+  idleIncrementalEntry,
   PLAN_ERROR,
   prepareSelectiveRestore,
   readRestorePlan,
@@ -584,10 +585,63 @@ describe('deciding which jobs restore selectively', () => {
     }
   })
 
-  it('never applies to a job that saves the cache', () => {
+  it('never extracts a partial target in a job that saves the cache', () => {
     // What that job saves is the tree it restored with its build on top. With
     // files left out, every entry would lack more than the one before it.
     expect(selectiveRestoreApplies({...job, save: true})).toBe(false)
+  })
+
+  it('leaves a separate entry in place only with a matching plan and no predicted rebuild', () => {
+    const t = tree()
+    const entryDirectory = path.join(t.root, 'entry')
+    const key = 'exact'
+    const saving = {...job, save: true}
+    const idle = (changes: string[] = [], manifest = 'saved', job = saving) =>
+      idleIncrementalEntry({key, job, entryDirectory, prepared: preparedFor(t, changes, manifest)})
+    expect(idle()).toBeUndefined()
+    const plan = record(t)
+    writeRestorePlan(entryDirectory, plan)
+    expect(idle()).toBeUndefined() // state for "other" has no unit in the plan
+    plan.state = plan.state.filter(state => state.crate !== 'other')
+    writeRestorePlan(entryDirectory, plan)
+    expect(idle()).toEqual({key, manifest: 'saved'})
+    expect(idleIncrementalEntry({key, job: saving, entryDirectory, prepared: undefined})).toBeUndefined()
+    for (const other of [
+      job,
+      {...saving, enabled: false},
+      {...saving, sourceTimes: false},
+      {...saving, cacheMode: 'objects'},
+      {...saving, platform: 'darwin' as const},
+      {...saving, platform: 'win32' as const}
+    ]) {
+      expect(idle([], 'saved', other)).toBeUndefined()
+    }
+    expect(idle([], 'other')).toBeUndefined()
+    for (const file of ['Cargo.lock', 'crates/c/src/main.rs', 'crates/b/data/table.txt']) {
+      expect(idle([file]), file).toBeUndefined()
+    }
+    writeRestorePlan(entryDirectory, {...plan, units: []})
+    expect(idle()).toBeUndefined()
+    writeRestorePlan(entryDirectory, {...plan, state: []})
+    expect(idle()).toBeUndefined()
+    writeFileSync(path.join(entryDirectory, RESTORE_PLAN_FILE), '{')
+    expect(idle()).toBeUndefined()
+  })
+
+  it('keeps state for a saving job when a generated file a build script watches changed', () => {
+    const t = tree()
+    const entryDirectory = path.join(t.root, 'entry')
+    const plan = record(t)
+    plan.state = plan.state.filter(state => state.crate !== 'other')
+    writeRestorePlan(entryDirectory, plan)
+    const inputs = {key: 'exact', job: {...job, save: true}, entryDirectory, prepared: preparedFor(t)}
+    const carried = (kept: boolean) => ({
+      savedTimes: 'saved',
+      files: new Map([['crates/b/data/generated.txt', kept]]),
+      dirs: new Map<string, boolean>()
+    })
+    expect(idleIncrementalEntry({...inputs, carried: carried(true)})).toBeDefined()
+    expect(idleIncrementalEntry({...inputs, carried: carried(false)})).toBeUndefined()
   })
 
   it('is turned off by either input, and belongs to the target mode only', () => {

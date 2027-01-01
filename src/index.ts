@@ -96,6 +96,7 @@ import {
   describeSelection,
   fileSha256,
   findOnPath,
+  idleIncrementalEntry,
   prepareSelectiveRestore,
   recordPlanForSave,
   restoreLeavingOut,
@@ -950,29 +951,37 @@ async function runCacheBackend(setup: CacheBackendSetup): Promise<void> {
       savedTimesRestoreMs
     })
   }
-  // A job that only restores leaves out what its build will write again, and
-  // the incremental state of crates that build will not compile.
+  const restoreJob = {
+    cacheMode: githubCacheMode,
+    save,
+    platform: process.platform,
+    enabled: core.getBooleanInput('selective-restore'),
+    sourceTimes: core.getBooleanInput('restore-source-times')
+  }
+  const planInputs = {
+    entryDirectory: sourceTimesEntryDirectory(),
+    prepared: preparedSourceTimes,
+    carried: carried && restorePlanIsRecorded(restoreJob)
+      ? {savedTimes: carried.records.savedTimes, ...carriedCheckout(carried)}
+      : undefined
+  }
+  // Saving jobs need the entire target. On an exact hit they can leave a
+  // separate incremental entry untouched if the plan predicts no rebuild.
+  const idle =
+    dependencySegment &&
+    targetSettings?.cacheDirectory &&
+    sourceTimesEntry === sourceTimesEntryKey(primaryKey)
+      ? idleIncrementalEntry({...planInputs, job: restoreJob, key: primaryKey})
+      : undefined
   let selective: SelectiveRestore | undefined
-  if (
-    selectiveRestoreApplies({
-      cacheMode: githubCacheMode,
-      save,
-      platform: process.platform,
-      enabled: core.getBooleanInput('selective-restore'),
-      sourceTimes: core.getBooleanInput('restore-source-times')
-    })
-  ) {
+  if (selectiveRestoreApplies(restoreJob)) {
     const prepared = prepareSelectiveRestore({
-      entryDirectory: sourceTimesEntryDirectory(),
-      prepared: preparedSourceTimes,
+      ...planInputs,
       workspace: process.env.GITHUB_WORKSPACE || process.cwd(),
       targetDirectory,
       mbxCache: targetSettings?.cacheDirectory,
       tempDirectory: process.env.RUNNER_TEMP || tmpdir(),
-      realTar: findOnPath('tar', process.env.PATH),
-      carried: carried
-        ? {savedTimes: carried.records.savedTimes, ...carriedCheckout(carried)}
-        : undefined
+      realTar: findOnPath('tar', process.env.PATH)
     })
     if (typeof prepared === 'string') {
       const message = `Selective restore: restoring everything because ${prepared}`
@@ -1026,6 +1035,7 @@ async function runCacheBackend(setup: CacheBackendSetup): Promise<void> {
   )
   const prefetch =
     mbxCache &&
+    !idle &&
     !directoryHasEntries(incrementalDirectory(mbxCache)) &&
     !(selective && selective.selection.rebuilt === 0)
       ? startIncrementalPrefetch(
@@ -1063,6 +1073,7 @@ async function runCacheBackend(setup: CacheBackendSetup): Promise<void> {
         revision: incrementalRevision,
         targetDirectory,
         selective,
+        idle,
         env: process.env,
         restore: async (paths, key, keys) =>
           (await restoreFromPrefetch(
@@ -1617,8 +1628,7 @@ async function postCache(): Promise<void> {
     if (recorded) core.info(recorded)
     const carrying = describeCarryPlan(carryPlan)
     if (carrying) core.info(carrying)
-    // What a job that only restores this tree can leave out, read from the
-    // tree as it is saved.
+    // What future jobs can leave out, read from the tree as it is saved.
     const plan =
       recordResult.status === 'recorded' &&
       restorePlanIsRecorded({
@@ -1734,6 +1744,9 @@ function incrementalStateUnchanged(mbxCache: string, key: string): boolean {
  * for a week is not carried on.
  */
 async function saveIncrementalAfterHit(key: string, mbxCache: string): Promise<void> {
+  // Even if an unexpected compilation produced state, publishing that subset
+  // as the newest entry would hide the complete state we skipped.
+  if (core.getState(INCREMENTAL_RESTORE_STATE) === 'not-needed') return
   const revision = core.getState(INCREMENTAL_REVISION_STATE)
   const directory = incrementalDirectory(mbxCache)
   if (!revision || !directoryHasEntries(directory)) return

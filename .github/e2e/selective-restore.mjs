@@ -13,8 +13,8 @@
 //          and the build must compile neither crate without it.
 //   clean  delete the cache entries this workflow run saved.
 //
-// Only a Linux job that will not save restores selectively. Every other job
-// must find the whole saved tree, and this script fails when it does not.
+// Only a Linux job that will not save can extract a partial tree. A saving
+// job with an unchanged checkout can skip the separate state on an exact hit.
 import {spawnSync} from 'node:child_process'
 import {existsSync, readFileSync, readdirSync, statSync, writeFileSync} from 'node:fs'
 import path from 'node:path'
@@ -210,9 +210,10 @@ function unchanged() {
   }
   const state = stateFiles('selbase').length + stateFiles('seltop').length
   console.log(`restored: layout ${base.perUnit ? 'per unit' : 'flat'}; ${state} state file(s)`)
-  const selective = process.env.SAVE_ELIGIBLE !== 'true' && base.perUnit
-  if (selective && state > 0) fail('a job that rebuilds no workspace unit restored incremental state')
-  if (!selective && state === 0) fail('a whole restore is missing the incremental state')
+  if (process.env.CACHE_HIT !== 'true') fail('the unchanged checkout did not hit the exact target')
+  if (process.env.SAVE_ELIGIBLE !== 'true') fail('the unchanged job was not eligible to save')
+  if (base.perUnit && state > 0) fail('a job that rebuilds no workspace unit restored incremental state')
+  if (!base.perUnit && state === 0) fail('a whole restore is missing the incremental state')
   const output = build('the build of an unchanged checkout')
   if (compiled(output, 'selbase') || compiled(output, 'seltop')) {
     fail('the build compiled a crate although nothing changed')

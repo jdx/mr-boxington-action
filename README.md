@@ -149,11 +149,11 @@ The incremental state is saved as a cache entry of its own, under the cache key
 followed by `-incremental-` and the commit, because it is a large part of the
 payload, a job that compiles no workspace crate never reads it, and it has to
 stay fresh while the large entry does not (see
-[how often the cache is saved](#how-often-the-cache-is-saved)). A job that saves
-the cache restores the newest such entry after the large entry, and so does a
-job that only restores, unless `selective-restore` finds that its build will
-rebuild no workspace unit; that job does not download it. Its download starts
-once the large entry's archive is downloaded, while that archive extracts, and
+[how often the cache is saved](#how-often-the-cache-is-saved)). Jobs restore
+the newest such entry unless [selective restore](#selective-restore) predicts
+no workspace rebuild. A saving job can skip that entry only on an exact
+dependency hit and leaves the saved state untouched. When needed, its download
+starts once the large entry's archive is downloaded, while that archive extracts, and
 goes to memory when it fits there. GitHub evicts entries separately, and fewer
 jobs read this one. When it is missing, the workspace
 crates a job compiles are compiled from scratch and nothing else changes.
@@ -375,12 +375,11 @@ cache on dependencies` names the files that went in.
 
 The saved `target` tree then holds the workspace crates as they were when the
 dependencies last changed, and Cargo rebuilds those that changed since. The
-incremental state is what makes that rebuild short, and it is saved on every
-push to the default branch, keyed on the commit, whether the large entry was an
-exact hit or not; each job restores the newest. mbx names a crate's state after
-its compiler invocation, which the dependencies decide and the `target` tree
-does not, so a job compiles a crate from the state of the previous push even
-though the tree it restored is older. A push that compiled no workspace crate,
+incremental state is what makes that rebuild short. A push to the default
+branch can update it under the new commit even on an exact hit on the large
+entry. mbx names a crate's state after its compiler invocation. The dependencies
+determine that invocation, so a job can use the state from a previous push
+even when it restores an older tree. A push that compiled no workspace crate,
 and whose collection dropped none of the state, saves nothing at all. Change
 `cache-generation` to save a fresh `target` tree sooner.
 
@@ -617,9 +616,11 @@ The save step logs how many files this applied to. A build script or procedural
 macro that reads a file without telling Cargo about it behaves as it does in a
 local build: Cargo does not run it again when only that file changes.
 
-`selective-restore` makes a job that only restores the cache, such as a pull
-request's, restore less of it. Most of a saved target directory is not used by
-such a job: the build writes the libraries and executables of every crate it
+### Selective restore
+
+`selective-restore` uses a plan to avoid restoring files a build will ignore.
+Most of a saved target directory goes unused in a restore-only job such as a
+pull request. The build writes the libraries and executables of every crate it
 compiles again, and never opens the incremental state of the crates it does not
 compile. On a GitHub-hosted runner, writing those files to disk first is most of
 what the restore takes.
@@ -635,8 +636,15 @@ times, so it knows which files changed. It leaves out of the restore:
   the fingerprint Cargo keeps for each of those crates;
 - mbx's incremental state for the workspace crates that will not be compiled.
 
-When no workspace unit will be rebuilt, the job does not download the cache
-entry that holds the incremental state at all.
+When the plan predicts no workspace rebuild, the job skips the separate
+incremental download. A saving job always restores the complete target. It can
+skip the separate entry only when the generated dependency key, saved source
+times and restored target all match the plan, and the plan knows every
+crate named in the recorded state. In that case it also skips the
+incremental upload, so an unexpected compilation cannot replace a complete
+entry with just the state of the crates it built. A saving job that restores
+a fallback key still downloads the state for the next save. If GitHub evicts
+an unused entry, the next edit compiles without that state.
 
 The log line that starts with `Selective restore:` says how many files and how
 much data were left out. Crates from registries, build scripts' executables and
@@ -657,9 +665,6 @@ builds it first, does not find the executable of a crate that changed.
 
 The whole cache is restored, as it is with the input off:
 
-- in every job that saves the cache, since that job's target directory becomes
-  the next cache, and a tree with files left out would make every cache hold
-  less than the one before it;
 - when a `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml` or
   `.cargo/config.toml` changed;
 - when the cache was saved by a version of the action that recorded no plan, or
@@ -673,8 +678,7 @@ The whole cache is restored, as it is with the input off:
 - when `restore-source-times` is off or could not set the times before the
   restore, which includes a runner that kept its target directory from an
   earlier job;
-- when the `tar` on `PATH` is not GNU tar, which the list of files to skip is
-  written for;
+- when a restore-only job cannot use GNU tar to skip individual files;
 - when the restore fails, stops part way, or brings back another cache than the
   one the plan was recorded for. The action then restores the cache a second
   time without leaving anything out and logs a warning. A selective restore
@@ -683,6 +687,8 @@ The whole cache is restored, as it is with the input off:
 It applies on Linux only. On macOS and Windows every job restores the whole
 cache and no plan is recorded, whatever the input says. Set the input to `false`
 to always restore the whole cache on Linux too.
+
+### Generated files
 
 `restore-generated-files` covers a build script that generates a file beside its
 sources, in a path git ignores, and asks Cargo to watch it with

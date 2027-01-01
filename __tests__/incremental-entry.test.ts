@@ -254,6 +254,18 @@ describe('restoring', () => {
     expect(deps.restore).not.toHaveBeenCalled()
   })
 
+  it('skips state in a saving job only for the exact key and the tree the plan describes', async () => {
+    const idle = {key: 'key', manifest: selection(0).manifest}
+    const exact = restoreDeps(job())
+    await expect(restoreIncrementalEntry({...exact, idle})).resolves.toBe('not-needed')
+    expect(exact.restore).not.toHaveBeenCalled()
+    for (const other of [{...idle, key: 'different'}, {...idle, manifest: 'different'}]) {
+      const deps = restoreDeps(job())
+      await expect(restoreIncrementalEntry({...deps, idle: other})).resolves.toBe('restored')
+      expect(deps.restore).toHaveBeenCalledOnce()
+    }
+  })
+
   it('restores with the plan wrapper first on PATH when a unit will be rebuilt', async () => {
     const setup = job()
     const deps = restoreDeps(setup)
