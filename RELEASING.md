@@ -44,9 +44,10 @@ gh workflow run start-release.yml -f dry-run=true
 ## Repository setup
 
 - A label `release`.
-- The secret `RELEASE_PLZ_GITHUB_TOKEN`, a fine-grained token able to write
-  repository contents and pull requests. What the workflow `GITHUB_TOKEN` pushes
-  starts no CI.
+- The variable `OCTROI_URL`, the environment `octroi` limited to `main`, and rules
+  for this repository in [octroi](https://github.com/jdx/octroi). It gives the
+  jobs that start a release and merge it back a token each, because what the
+  workflow `GITHUB_TOKEN` pushes starts no CI. Publishing uses `GITHUB_TOKEN`.
 - The repository variables `ANTHROPIC_FEDERATION_RULE_ID` and
   `ANTHROPIC_ORGANIZATION_ID`, which sign communique in to Claude through GitHub
   OIDC. Only `release.yml` on `main` is accepted.
