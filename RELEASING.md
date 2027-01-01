@@ -38,6 +38,10 @@ gh workflow run start-release.yml -f dry-run=true
   release pull request first.
 - Anything after the confirmation: repeat the failed jobs of the run. It finishes
   what is missing.
+- GitHub refuses the version's tag, which can happen if workflow files on `main` have
+  changed since the release was cut: nothing is published then, and repeating doesn't
+  help. Start the release again with `replace` once the newest commit on `main` has
+  passed its checks.
 - A conflict while merging back: resolve it on the release branch with a merge of
   `main`, and start `release.yml` again for the branch.
 
