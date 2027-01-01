@@ -1,15 +1,24 @@
 name: ci
 
+# The action is used as `./`, never as `$/`: release.yml calls this on main to
+# test a release commit, and `$/` would be the action on main instead.
+
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
+    inputs:
+      ref:
+        description: Release commit to test
+        type: string
 
 permissions:
   contents: read
 
+# Runs on main aren't cancelled: a release starts from a commit that passed.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.workflow }}-${{ inputs.ref || github.event.pull_request.number || github.sha }}
   cancel-in-progress: true
 
 jobs:
@@ -19,6 +28,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -40,6 +50,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       # The objects payload keeps its own lifecycle (import before the build,
       # export the closure after), so this job pins it explicitly and the
@@ -89,6 +100,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - id: mbx
         uses: ./
@@ -141,6 +153,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - name: Install the toolchain both jobs build with
         shell: bash
@@ -156,6 +169,8 @@ jobs:
           cache-generation: selective-ci-${{ github.run_id }}
           working-directory: .github/e2e/selective
           save-on-pull-request: true
+          # A release calls this workflow from one that was started by hand.
+          save-on-workflow-dispatch: true
       - run: mbx build --locked --manifest-path .github/e2e/selective/Cargo.toml
 
   # A restoring job whose checkout is the one that was saved: nothing is
@@ -170,6 +185,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - name: Install the toolchain both jobs build with
         shell: bash
@@ -208,6 +224,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - name: Install the toolchain both jobs build with
         shell: bash
@@ -252,6 +269,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - name: Install the toolchain both jobs build with
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
@@ -268,6 +286,8 @@ jobs:
           cache-generation: volume-ci-${{ github.run_id }}
           working-directory: .github/e2e/fixture
           save-on-pull-request: true
+          # A release calls this workflow from one that was started by hand.
+          save-on-workflow-dispatch: true
       - name: Check the fallback applied and restored nothing
         env:
           VOLUME_FALLBACK: ${{ steps.mbx.outputs.volume-fallback }}
@@ -298,6 +318,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - name: Install the toolchain both jobs build with
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
@@ -352,6 +373,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - name: Delete this run's cache entries
         env:
@@ -368,6 +390,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - name: Mount a volume that already holds a file over mbx's cache directory
         run: |
@@ -396,6 +419,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       # Nightly rather than a pinned release: what needs proving is that the key
       # follows the named toolchain instead of the default one, which takes a
@@ -440,6 +464,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       # `server` and its input names predate `remote` and must keep working.
       # The host never resolves, so mbx's connection check fails and the
@@ -465,6 +490,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       # Stands in for a runner action that points mbx at its own bucket. The
       # endpoint is a closed loopback port, so the probe fails at once without
@@ -501,6 +527,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       # With no remote anywhere, the backend must fail rather than leave mbx
       # quietly building against the local cache.
@@ -520,6 +547,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:

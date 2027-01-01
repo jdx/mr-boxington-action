@@ -12,3 +12,17 @@ correctness, and compatibility. Do not describe internal refactors as new user-f
 
 [defaults]
 emoji = false
+
+[release]
+# From the last tag and the titles of the commits since then.
+version = "tag"
+version_files = ["package.json", "package-lock.json"]
+# Follows the newest release, once that is public.
+moving_tags = ["v{major}"]
+title = "chore: release v{version}"
+labels = ["release"]
+checks = ["final"]
+# The daily run of start-release.yml starts a release only then. Half a day is
+# subtracted, so that a release from just after that run's time isn't late.
+every = "2d"
+types = ["feat", "fix"]

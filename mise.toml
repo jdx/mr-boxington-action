@@ -1,10 +1,4 @@
-[tasks.release-plz]
-run = "./scripts/release-plz.sh"
-
 [tools]
-communique = { version = "latest", minimum_release_age = "0s" }
-gh = "latest"
-git-cliff = "latest"
 hk = { version = "latest", minimum_release_age = "0s" }
 arbitre = { version = "latest", minimum_release_age = "0s" }
 node = "24"
