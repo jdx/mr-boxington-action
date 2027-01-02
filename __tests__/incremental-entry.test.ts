@@ -17,6 +17,7 @@ import {
   incrementalEntryKey,
   incrementalRestoreKeys,
   restoreIncrementalEntry,
+  saveIncrementalAfterExactHit,
   saveIncrementalEntry,
   saveWithoutIncremental,
   stateChangedSince
@@ -199,6 +200,61 @@ describe('saving', () => {
       info
     })
     expect(info).toHaveBeenCalledWith('Did not save the incremental state: no room')
+  })
+})
+
+describe('saving after an exact hit on the large entry', () => {
+  /** Restores the state from `entry`, then runs the save of the post step. */
+  async function afterRestoring(entry: string | undefined, changed: boolean) {
+    const setup = job()
+    const restore = restoreDeps(setup)
+    restore.restore.mockImplementation(async () => {
+      if (entry) write(path.join(setup.directory, 'dep-graph.bin'))
+      return entry
+    })
+    let restoredFrom: string | undefined
+    await restoreIncrementalEntry({...restore, onRestored: key => (restoredFrom = key)})
+    if (changed) write(path.join(setup.directory, 'compiled', 'dep-graph.bin'))
+    const deps = {
+      mbxCache: setup.mbxCache,
+      key: 'key',
+      revision: 'abc123',
+      restoredFrom,
+      prepare: vi.fn(async () => {}),
+      unchanged: vi.fn(() => !changed),
+      save: vi.fn(async () => 9),
+      info: vi.fn()
+    }
+    await saveIncrementalAfterExactHit(deps)
+    return {...deps, directory: setup.directory}
+  }
+
+  it.each([
+    ['changed', true],
+    ['did not change', false]
+  ])("packs nothing when this revision's own entry was restored and the state %s", async (_, changed) => {
+    const deps = await afterRestoring('key-incremental-abc123', changed)
+    expect(deps.prepare).not.toHaveBeenCalled()
+    expect(deps.save).not.toHaveBeenCalled()
+    expect(deps.info).toHaveBeenCalledOnce()
+    expect(deps.info).toHaveBeenCalledWith(
+      'Not saving the incremental state: this job restored it from key-incremental-abc123, and GitHub never replaces a cache entry'
+    )
+  })
+
+  it.each(['key-incremental-older', 'key-incremental', undefined])(
+    'saves changed state that was restored from %s',
+    async entry => {
+      const deps = await afterRestoring(entry, true)
+      expect(deps.prepare).toHaveBeenCalledOnce()
+      expect(deps.save).toHaveBeenCalledExactlyOnceWith([deps.directory], 'key-incremental-abc123')
+    }
+  )
+
+  it("does not save another revision's state that did not change", async () => {
+    const deps = await afterRestoring('key-incremental-older', false)
+    expect(deps.prepare).toHaveBeenCalledOnce()
+    expect(deps.save).not.toHaveBeenCalled()
   })
 })
 

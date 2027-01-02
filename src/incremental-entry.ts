@@ -163,6 +163,42 @@ export async function saveIncrementalEntry(deps: {
   }
 }
 
+/**
+ * Saves the incremental state of `revision` after an exact hit on the large
+ * entry `key`, unless this job restored it from the entry it would save.
+ *
+ * GitHub never replaces an entry, so that save is refused however much the
+ * job compiled since, and collecting and packing the state for it is wasted.
+ * It happens when an earlier job of the same run, or an earlier attempt, took
+ * the key. State restored from another revision's entry, or none, is saved.
+ * If the entry was evicted since the restore it is not saved again: asking
+ * costs a request in every such job, and the next revision saves its own.
+ */
+export async function saveIncrementalAfterExactHit(deps: {
+  mbxCache: string
+  key: string
+  revision: string
+  /** The key of the entry the state was restored from, if it was. */
+  restoredFrom: string | undefined
+  /** Reduces the state to what is worth saving. */
+  prepare: () => Promise<void>
+  /** Whether the prepared state is still the one that was restored. */
+  unchanged: () => boolean
+  save: (paths: string[], key: string) => Promise<number>
+  info: (message: string) => void
+}): Promise<void> {
+  const entry = incrementalEntryKey(deps.key, deps.revision)
+  if (deps.restoredFrom === entry) {
+    deps.info(
+      `Not saving the incremental state: this job restored it from ${entry}, and GitHub never replaces a cache entry`
+    )
+    return
+  }
+  await deps.prepare()
+  if (!directoryHasEntries(incrementalDirectory(deps.mbxCache)) || deps.unchanged()) return
+  await saveIncrementalEntry(deps)
+}
+
 export type IncrementalRestore =
   /** The restored cache holds the state itself, as earlier versions saved it. */
   | 'carried'
@@ -194,6 +230,8 @@ export async function restoreIncrementalEntry(deps: {
    * with one of `restoreKeys`, and returns the key it restored.
    */
   restore: (paths: string[], key: string, restoreKeys: string[]) => Promise<string | undefined>
+  /** Told the key of the entry the state was restored from. */
+  onRestored?: (key: string) => void
   info: (message: string) => void
   warn: (message: string) => void
 }): Promise<IncrementalRestore> {
@@ -249,6 +287,7 @@ export async function restoreIncrementalEntry(deps: {
   if (restored === 'failed' && selective) restored = await attempt(undefined)
   if (typeof restored === 'object') {
     deps.info(`Restored the incremental state from ${restored.key}`)
+    deps.onRestored?.(restored.key)
     return 'restored'
   }
   deps.info('No incremental state was restored; crates that are compiled start from scratch')

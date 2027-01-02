@@ -87,6 +87,7 @@ import {
   hasIncrementalEntry,
   incrementalDirectory,
   restoreIncrementalEntry,
+  saveIncrementalAfterExactHit,
   saveIncrementalEntry,
   saveWithoutIncremental,
   stateChangedSince
@@ -216,6 +217,8 @@ const INCREMENTAL_REVISION_STATE = 'mbx-incremental-revision'
 const INCREMENTAL_RESTORED_AT_STATE = 'mbx-incremental-restored-at'
 /** The large entry key the incremental state was restored beside. */
 const INCREMENTAL_RESTORED_BESIDE_STATE = 'mbx-incremental-restored-beside'
+/** The key of the entry the main step restored the incremental state from. */
+const INCREMENTAL_RESTORED_FROM_STATE = 'mbx-incremental-restored-from'
 /** How the main step got the incremental state, an `IncrementalRestore`. */
 const INCREMENTAL_RESTORE_STATE = 'mbx-incremental-restore'
 const CACHE_ARCHIVE_NAME = 'github-actions-cache-v1.tar'
@@ -1081,6 +1084,7 @@ async function runCacheBackend(setup: CacheBackendSetup): Promise<void> {
             {largeKey, key, restoreKeys: keys},
             prefetchDeps
           )) ?? restoreCached({paths, key, restoreKeys: keys}),
+        onRestored: key => core.saveState(INCREMENTAL_RESTORED_FROM_STATE, key),
         info: message => core.info(message),
         warn: message => core.warning(message)
       })
@@ -1765,22 +1769,24 @@ async function saveIncrementalAfterHit(key: string, mbxCache: string): Promise<v
   const mbx = core.getState(MBX_STATE)
   const cargoWorkspace = core.getState(CARGO_WORKSPACE_STATE) || process.cwd()
   const toolDirectory = targetToolDirectory(process.env, homedir())
-  // The target directory is not saved, so its records are not kept for the
-  // collection, which then leaves its build units alone.
-  await prepareCarriedIncrementalState({
-    reduce: () => reduceMbxCacheToIncremental(mbxCache, toolDirectory, process.platform),
-    collect: async () => {
-      if (!mbx) throw new Error('the action recorded no mbx executable')
-      const env = carriedStateCollectionEnv(process.env, mbxCache)
-      return exec.exec(mbx, ['gc'], {cwd: cargoWorkspace, env, ignoreReturnCode: true})
-    },
-    warn: message => core.warning(message)
-  })
-  if (!directoryHasEntries(directory) || incrementalStateUnchanged(mbxCache, key)) return
-  await saveIncrementalEntry({
+  await saveIncrementalAfterExactHit({
     mbxCache,
     key,
     revision,
+    restoredFrom: core.getState(INCREMENTAL_RESTORED_FROM_STATE) || undefined,
+    // The target directory is not saved, so its records are not kept for the
+    // collection, which then leaves its build units alone.
+    prepare: () =>
+      prepareCarriedIncrementalState({
+        reduce: () => reduceMbxCacheToIncremental(mbxCache, toolDirectory, process.platform),
+        collect: async () => {
+          if (!mbx) throw new Error('the action recorded no mbx executable')
+          const env = carriedStateCollectionEnv(process.env, mbxCache)
+          return exec.exec(mbx, ['gc'], {cwd: cargoWorkspace, env, ignoreReturnCode: true})
+        },
+        warn: message => core.warning(message)
+      }),
+    unchanged: () => incrementalStateUnchanged(mbxCache, key),
     save: (paths, stateKey) =>
       withCompressionWrapper(
         writeCompressionWrapper({
