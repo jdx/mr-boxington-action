@@ -1,5 +1,22 @@
+min_version = "2026.12.23"
+
 [tools]
 hk = { version = "latest", minimum_release_age = "0s" }
 arbitre = { version = "latest", minimum_release_age = "0s" }
 node = "24"
 pkl = "latest"
+
+[tasks."upgrade:generate"]
+run = ["npm ci", "npm run build"]
+
+[upgrade_prs]
+extends = "git::https://github.com/jdx/workflows.git//upgrade-prs.toml"
+schedule = "friday"
+
+[upgrade_prs.groups.node]
+tools = ["node"]
+
+[upgrade_prs.groups.node-major]
+tools = ["node"]
+bump = true
+automerge = false
