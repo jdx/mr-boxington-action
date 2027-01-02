@@ -380,7 +380,9 @@ branch can update it under the new commit even on an exact hit on the large
 entry. mbx names a crate's state after its compiler invocation. The dependencies
 determine that invocation, so a job can use the state from a previous push
 even when it restores an older tree. A push that compiled no workspace crate,
-and whose collection dropped none of the state, saves nothing at all. Change
+and whose collection dropped none of the state, saves nothing at all. Nor does
+a job that restored the state of its own commit, as when an earlier job of the
+run saved it, since GitHub never replaces a cache entry. Change
 `cache-generation` to save a fresh `target` tree sooner.
 
 Saving pull requests and dispatches use the same digest for the large entry, so
